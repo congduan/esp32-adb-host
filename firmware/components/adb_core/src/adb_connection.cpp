@@ -125,6 +125,7 @@ void AdbConnection::connect(int ms, int auth_ms) {
   awaiting_auth = false;
   auth_slice = false;
   device_banner = BannerInfo{};
+  maxdata = kMaxDataV1;
   incoming.clear();
   queued_bytes = 0;
   struct ConnectGuard {
@@ -132,6 +133,7 @@ void AdbConnection::connect(int ms, int auth_ms) {
     bool &slice;
     bool &ready;
     bool &stream;
+    uint32_t &maxdata;
     BannerInfo &banner;
     ITransport &t;
     bool ok = false;
@@ -141,17 +143,20 @@ void AdbConnection::connect(int ms, int auth_ms) {
         stream = false;
         awaiting = false;
         slice = false;
+        maxdata = kMaxDataV1;
         banner = BannerInfo{};
         t.close();
       }
     }
-  } guard{awaiting_auth, auth_slice, ready, stream, device_banner, t};
+  } guard{awaiting_auth, auth_slice, ready, stream, maxdata, device_banner, t};
   if (!t.open())
     throw std::runtime_error("ADB open failed");
   std::string banner = host_banner();
   Bytes b(banner.begin(), banner.end());
   b.push_back(0);
-  send({A_CNXN, VERSION, 4096, b});
+  if (b.size() > kMaxBannerLen)
+    throw std::runtime_error("host banner too long");
+  send({A_CNXN, VERSION, kMaxDataV2, b});
   bool signed_once = false;
   bool pubkey_sent = false;
   bool tls = false;
@@ -190,7 +195,6 @@ void AdbConnection::connect(int ms, int auth_ms) {
         throw std::runtime_error(
             "ADB authorization cancelled: 已取消等待授权");
       }
-      maxdata = std::min<uint32_t>(p.arg1, 4096);
       // Only the first kMaxBannerLen bytes can be parsed, so bound the NUL
       // search too instead of scanning up to MAX_PAYLOAD.
       auto banner_end = p.data.begin() +
@@ -199,6 +203,11 @@ void AdbConnection::connect(int ms, int auth_ms) {
       size_t len = size_t(nul - p.data.begin());
       device_banner =
           parse_banner(std::string(p.data.begin(), p.data.begin() + len));
+      // Dual-track: only shell_v2 devices may exceed the ADB v1 4 KiB limit;
+      // every peer is capped at our 64 KiB budget regardless of its arg1.
+      uint32_t peer_max = std::min<uint32_t>(p.arg1, kMaxDataV2);
+      maxdata =
+          device_shell_v2() ? peer_max : std::min<uint32_t>(peer_max, kMaxDataV1);
       awaiting_auth = false;
       auth_slice = false;
       ready = true;
@@ -247,6 +256,7 @@ void AdbConnection::disconnect() {
   awaiting_auth = false;
   auth_slice = false;
   device_banner = BannerInfo{};
+  maxdata = kMaxDataV1;
   incoming.clear();
   queued_bytes = 0;
   t.close();

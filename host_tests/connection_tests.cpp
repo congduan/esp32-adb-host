@@ -60,8 +60,10 @@ class FakeTransport : public ITransport {
     }
     if (step == 0) {
       check(p.command == A_CNXN);
+      host_maxdata = p.arg1;
       host_banner = banner_text(p.data);
       check(host_banner == "host::features=shell_v2;");
+      check(p.data.size() <= kMaxBannerLen);
       queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 42)});
       step = 1;
     } else if (step == 1) {
@@ -79,7 +81,7 @@ class FakeTransport : public ITransport {
         queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 43)});
         step = 2;
       } else {
-        queue({A_CNXN, VERSION, 4096, cnxn_reply()});
+        queue({A_CNXN, VERSION, cnxn_maxdata, cnxn_reply()});
         step = 3;
       }
     } else if (step == 2) {
@@ -91,7 +93,7 @@ class FakeTransport : public ITransport {
         queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 44)});
         step = 3;
       } else {
-        queue({A_CNXN, VERSION, 4096, cnxn_reply()});
+        queue({A_CNXN, VERSION, cnxn_maxdata, cnxn_reply()});
         step = 3;
       }
     } else if (step == 3) {
@@ -121,7 +123,9 @@ class FakeTransport : public ITransport {
       queue({A_CLSE, 99, local, {}});
       step = 4;
     } else if (upload && p.command == A_WRTE) {
-      check(p.arg0 == local && p.arg1 == 99 && p.data.size() <= 4096);
+      check(p.arg0 == local && p.arg1 == 99 &&
+            p.data.size() <= cnxn_maxdata);
+      uploads.push_back(p.data);
       uploaded += p.data.size();
       ++write_packets;
       queue({A_OKAY, 99, local, {}});
@@ -140,10 +144,13 @@ public:
     if (tls_mode == 2) return false;
     if (tls_mode == 3) queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 42)});
     else if (tls_mode == 5) queue({A_STLS, kStlsVersion, 0, {}});
-    else queue({A_CNXN, VERSION, 4096, cnxn_reply()});
+    else queue({A_CNXN, VERSION, cnxn_maxdata, cnxn_reply()});
     return true;
   }
   size_t uploaded = 0, write_packets = 0;
+  uint32_t host_maxdata = 0;
+  uint32_t cnxn_maxdata = 4096;
+  std::vector<Bytes> uploads;
   int pubkey_writes = 0;
   std::string cnxn_banner = "device::features=shell_v2;";
   std::string host_banner;
@@ -743,5 +750,108 @@ int main() {
     auto r = run_shell(c, "getprop");
     check(t.opened_service == "shell,v2,raw:getprop");
     check(r.exit_known && r.exit_code == 7 && r.stderr_text == "e");
+  }
+  // Host advertises 64 KiB in A_CNXN arg1; banner text stays under the 4 KiB
+  // MAX_PAYLOAD_V1 limit; effective maxdata resets to 4 KiB when disconnected.
+  {
+    FakeTransport t(key, false);
+    AdbConnection c(t, key);
+    check(c.effective_maxdata() == 4096);
+    c.connect();
+    check(t.host_maxdata == 65536 && t.host_maxdata == kMaxDataV2);
+    check(t.host_banner == "host::features=shell_v2;" &&
+          t.host_banner.size() + 1 <= 4096);
+    check(c.device_shell_v2() && c.effective_maxdata() == 4096);
+    c.disconnect();
+    check(c.effective_maxdata() == 4096);
+  }
+  // Dual-track maxdata: shell_v2 raises to min(device arg1, 64 KiB); devices
+  // without shell_v2 (or with unparseable features) stay at 4 KiB.
+  {
+    struct MaxDataCase {
+      uint32_t device_arg1;
+      const char *banner;
+      uint32_t expected;
+    };
+    const MaxDataCase cases[] = {
+        {4096, "device::features=shell_v2;", 4096},
+        {65536, "device::features=shell_v2;", 65536},
+        {65536, "device::features=cmd;", 4096},
+        {65536, "device::", 4096},
+        {65536, "", 4096},
+        {1024 * 1024, "device::features=shell_v2;", 65536},
+        {1024 * 1024, "device::features=cmd;", 4096},
+        {1, "device::features=shell_v2;", 1},
+    };
+    for (const auto &tc : cases) {
+      FakeTransport t(key, false);
+      t.cnxn_maxdata = tc.device_arg1;
+      t.cnxn_banner = tc.banner;
+      AdbConnection c(t, key);
+      c.connect();
+      check(c.is_ready() && c.effective_maxdata() == tc.expected);
+      check(t.host_maxdata == 65536);
+      c.disconnect();
+      check(c.effective_maxdata() == 4096);
+    }
+  }
+  // write_stream with 64 KiB maxdata slices a >64 KiB payload into two A_WRTE
+  // packets whose sizes and concatenated bytes match the input.
+  {
+    FakeTransport t(key, false, true);
+    t.cnxn_maxdata = 65536;
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.effective_maxdata() == 65536);
+    c.open_stream("sync:");
+    Bytes payload(70000);
+    for (size_t i = 0; i < payload.size(); ++i)
+      payload[i] = uint8_t(i * 17 + 3);
+    c.write_stream(payload);
+    check(t.write_packets == 2 && t.uploads.size() == 2);
+    check(t.uploads[0].size() == 65536 && t.uploads[1].size() == 4464);
+    check(t.uploads[0].size() + t.uploads[1].size() == payload.size());
+    for (const auto &p : t.uploads)
+      check(p.size() <= c.effective_maxdata());
+    Bytes rebuilt = t.uploads[0];
+    rebuilt.insert(rebuilt.end(), t.uploads[1].begin(), t.uploads[1].end());
+    check(rebuilt == payload);
+    check(c.read_stream() == Bytes{'i'});
+    c.close_stream();
+    check(!c.stream_open());
+  }
+  // open_stream service+1 bound follows effective maxdata on both tracks.
+  {
+    FakeTransport t(key, false);
+    t.cnxn_maxdata = 65536;
+    AdbConnection c(t, key);
+    c.connect();
+    c.open_stream(std::string(65535, 's'));
+    check(c.stream_open());
+    c.close_stream();
+    check(!c.stream_open());
+    bool threw = false;
+    try {
+      c.open_stream(std::string(65536, 's'));
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    check(threw);
+  }
+  {
+    FakeTransport t(key, false);
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.effective_maxdata() == 4096);
+    c.open_stream(std::string(4095, 's'));
+    check(c.stream_open());
+    c.close_stream();
+    bool threw = false;
+    try {
+      c.open_stream(std::string(4096, 's'));
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    check(threw);
   }
 }

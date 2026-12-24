@@ -24,6 +24,17 @@ namespace adb {
 // Default window to wait for the user to accept the USB debugging prompt after
 // the host sends AUTH_RSAPUBLICKEY.
 constexpr int kAuthWaitMs = 60000;
+// Host advertises 64 KiB in A_CNXN arg1 (capped by our peer receive budget).
+// The A_CNXN banner text itself stays <= 4096 B (AOSP MAX_PAYLOAD_V1) because
+// the peer's packet limit is not known yet at connect time.
+// Dual-track effective maxdata after the device A_CNXN
+// (peer_max = min(device arg1, kMaxDataV2)):
+//   - device banner advertises shell_v2 -> peer_max
+//   - otherwise (including unparseable features) -> min(peer_max, kMaxDataV1)
+// Rationale: AOSP atransport::update_version() converges to min(payload,
+// MAX_PAYLOAD), and pre-shell_v2 devices are kept at the v1 4 KiB limit.
+constexpr uint32_t kMaxDataV1 = 4096;
+constexpr uint32_t kMaxDataV2 = 64 * 1024;
 enum class HandshakeEvent {
   Token,                 // device requested authentication
   SignatureSent,         // host answered with an RSA signature
@@ -35,7 +46,7 @@ using HandshakeCallback = void (*)(void *, HandshakeEvent);
 class AdbConnection {
   ITransport &t;
   Crypto &key;
-  uint32_t local = 0, remote = 0, maxdata = 4096;
+  uint32_t local = 0, remote = 0, maxdata = kMaxDataV1;
   bool ready = false, stream = false;
   BannerInfo device_banner; // worker-only, populated from the device A_CNXN
   std::deque<Bytes> incoming;
@@ -85,6 +96,10 @@ public:
   bool device_shell_v2() const {
     return device_has_feature(kFeatureShellV2);
   }
+  // Effective negotiated maxdata (payload cap for A_WRTE / A_OPEN), at most
+  // kMaxDataV2 and governed by the dual-track rule documented above. Only
+  // accessed by the worker thread that owns the connection.
+  uint32_t effective_maxdata() const { return maxdata; }
   void open_stream(const std::string &, int timeout_ms = 5000);
   void write_stream(const Bytes &, int timeout_ms = 5000);
   Bytes read_stream(int timeout_ms = 5000);
