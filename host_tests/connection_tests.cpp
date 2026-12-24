@@ -19,6 +19,14 @@ std::string banner_text(const Bytes &b) {
   auto nul = std::find(b.begin(), b.end(), 0);
   return std::string(b.begin(), nul);
 }
+Bytes encoded_frames(const std::vector<ShellFrame> &frames) {
+  Bytes all;
+  for (const auto &f : frames) {
+    auto b = encode_shell(f);
+    all.insert(all.end(), b.begin(), b.end());
+  }
+  return all;
+}
 class FakeTransport : public ITransport {
   Bytes input;
   std::deque<uint8_t> output;
@@ -96,7 +104,9 @@ class FakeTransport : public ITransport {
         step = 4;
         return;
       }
-      if (plain_shell) {
+      if (has_custom_reply) {
+        queue({A_WRTE, 99, local, custom_shell_reply});
+      } else if (plain_shell) {
         queue({A_WRTE, 99, local, Bytes{'o', '\r', '\n', 'k', '\r', '\n'}});
       } else {
         Bytes all;
@@ -139,9 +149,14 @@ public:
   std::string host_banner;
   std::string opened_service;
   bool plain_shell = false;
+  bool has_custom_reply = false;
+  Bytes custom_shell_reply;
   FakeTransport(Crypto &k, bool f, bool u = false, bool df = false)
       : key(k), fallback(f), upload(u), double_fallback(df) {}
   bool open() override {
+    step = 0;
+    input.clear();
+    output.clear();
     connected = true;
     return true;
   }
@@ -542,6 +557,9 @@ int main() {
         {"device::ro.product.name=a=b;", {}},
         {"device::ro.product.name=a=b;features=shell_v2;", {"shell_v2"}},
         {"device::features=shell_v2;ro.product.model=x:y", {"shell_v2"}},
+        {"device::features=SHELL_V2;", {"SHELL_V2"}},
+        {"device::features=shell_v2;features=;", {}},
+        {"device::features=a=b;", {}},
     };
     for (const auto &tc : cases) {
       auto info = parse_banner(tc.banner);
@@ -549,8 +567,140 @@ int main() {
       for (const auto &f : tc.features)
         check(has_feature(info, f.c_str()));
     }
+    check(parse_banner("host::features=shell_v2;").type == "host");
+    check(parse_banner("device::features=shell_v2;").type == "device");
+    check(parse_banner("bootloader::").type == "bootloader");
+    check(parse_banner("").type.empty());
+    check(!has_feature(parse_banner("device::features=SHELL_V2;"), "shell_v2"));
+    check(has_feature(parse_banner("device::features=SHELL_V2;"), "SHELL_V2"));
     check(!has_feature(parse_banner("device::features=shell_v2;"), "cmd"));
     check(!has_feature(parse_banner("device::features=shell_v2;"), nullptr));
+  }
+  // Banner caps: parse_banner truncates at kMaxBannerLen and caps features at
+  // kMaxFeatures, so oversized/untrusted banners cannot exhaust small DRAM.
+  {
+    std::string long_banner = "device::features=shell_v2,";
+    long_banner += std::string(kMaxBannerLen + 100, 'x');
+    auto info = parse_banner(long_banner);
+    check(info.type == "device" && info.features.size() <= kMaxFeatures);
+    check(has_feature(info, kFeatureShellV2));
+    std::string beyond = "device::" + std::string(kMaxBannerLen, 'a') +
+                         "features=shell_v2;";
+    check(!has_feature(parse_banner(beyond), kFeatureShellV2));
+    std::string many = "device::features=";
+    for (int i = 0; i < 200; ++i) {
+      if (i)
+        many += ',';
+      many += "f" + std::to_string(i);
+    }
+    many += ';';
+    auto many_info = parse_banner(many);
+    check(many_info.features.size() == kMaxFeatures);
+    check(many_info.features.front() == "f0" &&
+          !has_feature(many_info, "f199"));
+  }
+  {
+    // connect() applies the same cap before constructing the banner string.
+    FakeTransport t(key, false);
+    t.cnxn_banner = "device::features=shell_v2," +
+                    std::string(kMaxBannerLen + 200, 'z') + ";";
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.device_shell_v2());
+    check(c.device_info().features.size() <= kMaxFeatures);
+  }
+  // A_CNXN banner with a NUL terminator and dirty bytes after the NUL: only
+  // bytes before the first NUL are parsed.
+  {
+    FakeTransport t(key, false);
+    t.cnxn_banner = std::string("device::features=shell_v2;", 26) +
+                    std::string("\0dirty\0features=cmd;", 20);
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.device_shell_v2() &&
+          c.device_info().features ==
+              std::vector<std::string>{"shell_v2"});
+    auto r = run_shell(c, "id");
+    check(t.opened_service == "shell,v2,raw:id" && r.exit_known);
+  }
+  // device_banner is cleared on disconnect and on failed connect rollback;
+  // reusing the same connection with a non-v2 device falls back to "shell:".
+  {
+    FakeTransport t(key, false);
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.device_shell_v2());
+    c.disconnect();
+    check(!c.is_ready() && !c.device_shell_v2() &&
+          c.device_info().features.empty() && c.device_info().type.empty());
+    t.cnxn_banner = "device::features=cmd;";
+    t.plain_shell = true;
+    c.connect();
+    check(c.is_ready() && !c.device_shell_v2());
+    auto r = run_shell(c, "id");
+    check(t.opened_service == "shell:id" && !r.exit_known &&
+          r.exit_code == -1);
+  }
+  {
+    FakeTransport t(key, false);
+    AdbConnection c(t, key);
+    c.set_event_callback([](void *, HandshakeEvent ev) {
+      if (ev == HandshakeEvent::Connected)
+        throw std::runtime_error("callback failed");
+    });
+    bool failed = false;
+    try {
+      c.connect();
+    } catch (const std::runtime_error &) {
+      failed = true;
+    }
+    check(failed && !c.is_ready() && !c.device_shell_v2() &&
+          c.device_info().features.empty() && !t.is_connected());
+  }
+  // v2 response without an id==3 exit frame or with a residual half-frame must
+  // be rejected as truncated; plain "shell:" never parses frames.
+  for (const Bytes &reply :
+       {encoded_frames({ShellFrame{1, {'o', 'k'}}}),
+        encoded_frames({ShellFrame{1, {'o', 'k'}}, ShellFrame{1, {0x05}}})}) {
+    FakeTransport t(key, false);
+    t.has_custom_reply = true;
+    t.custom_shell_reply = reply;
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.device_shell_v2());
+    std::string error;
+    try {
+      run_shell(c, "id");
+    } catch (const std::runtime_error &e) {
+      error = e.what();
+    }
+    check(error.find("truncated shell response") != std::string::npos);
+    check(t.opened_service == "shell,v2,raw:id");
+  }
+  {
+    FakeTransport t(key, false);
+    t.cnxn_banner = "device::features=cmd;";
+    t.plain_shell = true;
+    t.has_custom_reply = true;
+    t.custom_shell_reply = Bytes{'o', 'k', 1, 5, 0, 0, 0};
+    AdbConnection c(t, key);
+    c.connect();
+    auto r = run_shell(c, "id");
+    check(t.opened_service == "shell:id");
+    check(r.stdout_text ==
+          std::string("ok") + std::string("\x01\x05\x00\x00\x00", 5));
+    check(r.stderr_text.empty() && !r.exit_known && r.exit_code == -1);
+  }
+  {
+    FakeTransport t(key, false);
+    t.cnxn_banner = "device::features=cmd;";
+    t.plain_shell = true;
+    t.has_custom_reply = true;
+    AdbConnection c(t, key);
+    c.connect();
+    auto r = run_shell(c, "id");
+    check(t.opened_service == "shell:id" && r.stdout_text.empty() &&
+          r.stderr_text.empty() && !r.exit_known && r.exit_code == -1);
   }
   // Device without shell_v2: plain "shell:" fallback, raw bytes as stdout,
   // exit code unknown (never reported as 0).
