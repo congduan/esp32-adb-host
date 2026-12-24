@@ -9,7 +9,11 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ### Added
 
 - TLS 1.3 transport, client certificate generation and end-to-end wireless
-  debugging pairing over TLS (M3b, in progress).
+  debugging pairing over TLS (M3b; host tests and firmware build passed,
+  hardware interoperability pending).
+- Dedicated pairing worker, GUID status in UI/console, and one automatic TLS
+  ADB connection attempt after pairing.
+- Atomic cached certificate/key snapshots and corrected key regeneration.
 
 ## [0.1.0] - 2026-12-24
 
