@@ -173,6 +173,7 @@ static lv_obj_t *auth_button = nullptr;
 static lv_obj_t *auth_button_lbl = nullptr;
 static int auth_seconds_shown = -1;
 static bool auth_failed = false;
+static uint32_t auth_prompt_seq = 0;
 static std::string auth_status_text;
 static std::string auth_button_text;
 
@@ -445,6 +446,7 @@ static void reset_screen_refs() {
   auth_button = auth_button_lbl = nullptr;
   auth_seconds_shown = -1;
   auth_failed = false;
+  auth_prompt_seq = 0;
   auth_status_text.clear();
   auth_button_text.clear();
   files_tf_lbl = files_bar = files_prog_lbl = files_status_lbl = nullptr;
@@ -1685,6 +1687,13 @@ static void auth_button_clicked(lv_event_t *) {
     manager->disconnect();
   show_device(current_id);
 }
+static std::string auth_fingerprint_text() {
+  auto k = manager->key_info();
+  if (k.ready && k.fingerprint.size() >= 8)
+    return "公钥指纹 " + k.fingerprint.substr(0, 8) + "\n" +
+           k.fingerprint.substr(8);
+  return "公钥指纹 生成中...";
+}
 static void update_auth_prompt_screen() {
   if (current_screen != Screen::AuthPrompt)
     return;
@@ -1699,6 +1708,46 @@ static void update_auth_prompt_screen() {
     return;
   }
   auto prompt = manager->auth_prompt();
+  if (prompt.seq != auth_prompt_seq) {
+    auth_prompt_seq = prompt.seq;
+    auth_seconds_shown = -1;
+    auth_failed = false;
+    if (auth_name)
+      lv_label_set_text(auth_name, d->name.c_str());
+    if (auth_fp) {
+      std::string fp = auth_fingerprint_text();
+      lv_label_set_text(auth_fp, fp.c_str());
+    }
+    if (auth_countdown)
+      lv_obj_remove_flag(auth_countdown, LV_OBJ_FLAG_HIDDEN);
+    auth_status_text.clear();
+    if (auth_status)
+      lv_label_set_text(auth_status, "");
+  }
+  if (d->lost || d->state == DeviceState::error ||
+      d->state == DeviceState::disconnected) {
+    if (!auth_failed) {
+      auth_failed = true;
+      std::string reason;
+      if (d->lost)
+        reason = "设备已丢失";
+      else
+        reason = d->reason.empty() ? std::string("连接失败") : d->reason;
+      if (auth_countdown)
+        lv_obj_add_flag(auth_countdown, LV_OBJ_FLAG_HIDDEN);
+      auth_status_text = reason;
+      if (auth_status) {
+        lv_obj_set_style_text_color(auth_status, lv_color_hex(COL_ERR), 0);
+        lv_label_set_text(auth_status, reason.c_str());
+      }
+      auth_button_text = "返回";
+      if (auth_button_lbl)
+        lv_label_set_text(auth_button_lbl, "返回");
+    }
+    if (auth_button)
+      lv_obj_remove_state(auth_button, LV_STATE_DISABLED);
+    return;
+  }
   bool pending = prompt.pending && prompt.device_id == current_id;
   if (pending) {
     if (auth_failed) {
@@ -1722,30 +1771,18 @@ static void update_auth_prompt_screen() {
       auth_button_text = "取消";
       if (auth_button_lbl)
         lv_label_set_text(auth_button_lbl, "取消");
-      if (auth_button)
-        lv_obj_remove_state(auth_button, LV_STATE_DISABLED);
     }
+    if (auth_button)
+      lv_obj_remove_state(auth_button, LV_STATE_DISABLED);
     return;
   }
-  if (d->state == DeviceState::error ||
-      d->state == DeviceState::disconnected) {
+  if (d->state == DeviceState::discovered) {
     if (!auth_failed) {
-      auth_failed = true;
-      std::string reason =
-          d->reason.empty() ? std::string("连接失败") : d->reason;
-      if (auth_countdown)
-        lv_obj_add_flag(auth_countdown, LV_OBJ_FLAG_HIDDEN);
-      auth_status_text = reason;
-      if (auth_status) {
-        lv_obj_set_style_text_color(auth_status, lv_color_hex(COL_ERR), 0);
-        lv_label_set_text(auth_status, reason.c_str());
-      }
-      auth_button_text = "返回";
-      if (auth_button_lbl)
-        lv_label_set_text(auth_button_lbl, "返回");
-      if (auth_button)
-        lv_obj_remove_state(auth_button, LV_STATE_DISABLED);
+      show_device(current_id);
+      return;
     }
+    if (auth_button)
+      lv_obj_remove_state(auth_button, LV_STATE_DISABLED);
     return;
   }
   // Wait for the handshake outcome to settle (avoid page thrashing).
@@ -1766,14 +1803,9 @@ static void show_auth_prompt(int id) {
   auto *s = make_screen();
   make_label(s, "等待手机授权", &subtitle_font, 0xffffff, 280, 24);
   auth_name = make_label(s, d->name.c_str(), &body_font, 0xffffff, 280, 58);
-  auto k = manager->key_info();
-  std::string fp;
-  if (k.ready && k.fingerprint.size() >= 8) {
-    fp = "公钥指纹 " + k.fingerprint.substr(0, 8) + "\n" +
-         k.fingerprint.substr(8);
-  } else {
-    fp = "公钥指纹 生成中...";
-  }
+  lv_label_set_long_mode(auth_name, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_height(auth_name, 24);
+  std::string fp = auth_fingerprint_text();
   auth_fp = make_label(s, fp.c_str(), &small_font, COL_MUTED, 280, 100);
   make_label(s, "请在手机上点「允许 USB 调试」\n若未弹出，请检查线缆/解锁屏幕",
              &body_font, 0xffffff, 280, 152);

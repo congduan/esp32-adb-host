@@ -173,6 +173,7 @@ class DeviceManager {
   int session_id = 0; // protected by lock
   int connecting_id = 0; // worker-only
   std::atomic<int> pending_disconnect_id{0};
+  std::atomic<int> lost_connect_id{0};
   AuthPrompt auth_prompt_;
   std::chrono::steady_clock::time_point auth_deadline_{};
   int cancelled_connect_id = 0; // protected by lock

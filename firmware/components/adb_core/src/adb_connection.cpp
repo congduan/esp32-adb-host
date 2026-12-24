@@ -32,8 +32,9 @@ int AdbConnection::remaining() const {
 }
 void AdbConnection::transfer(uint8_t *b, size_t n, bool wr) {
   static constexpr int kAuthSliceMs = 250;
+  const bool slicing = auth_slice && !wr;
   while (n) {
-    if (auth_slice && cancel_requested()) {
+    if (slicing && cancel_requested()) {
       ready = stream = false;
       awaiting_auth = false;
       auth_slice = false;
@@ -41,7 +42,7 @@ void AdbConnection::transfer(uint8_t *b, size_t n, bool wr) {
       throw std::runtime_error("ADB authorization cancelled: 已取消等待授权");
     }
     int wait_ms;
-    if (auth_slice) {
+    if (slicing) {
       auto d = std::chrono::duration_cast<std::chrono::milliseconds>(
                    end - std::chrono::steady_clock::now())
                    .count();
@@ -58,17 +59,17 @@ void AdbConnection::transfer(uint8_t *b, size_t n, bool wr) {
       wait_ms = remaining();
     }
     int slice = wait_ms;
-    if (auth_slice && slice > kAuthSliceMs)
+    if (slicing && slice > kAuthSliceMs)
       slice = kAuthSliceMs;
     if (slice <= 0)
       slice = 1;
     int r = wr ? t.write(b, n, slice) : t.read(b, n, slice);
-    if (r == 0 && auth_slice)
+    if (r == 0 && slicing)
       continue;
     if (r <= 0 || size_t(r) > n) {
       ready = stream = false;
       t.close();
-      if (auth_slice && cancel_requested()) {
+      if (slicing && cancel_requested()) {
         awaiting_auth = false;
         auth_slice = false;
         throw std::runtime_error(
@@ -121,6 +122,23 @@ void AdbConnection::connect(int ms, int auth_ms) {
   auth_slice = false;
   incoming.clear();
   queued_bytes = 0;
+  struct ConnectGuard {
+    bool &awaiting;
+    bool &slice;
+    bool &ready;
+    bool &stream;
+    ITransport &t;
+    bool ok = false;
+    ~ConnectGuard() {
+      if (!ok) {
+        ready = false;
+        stream = false;
+        awaiting = false;
+        slice = false;
+        t.close();
+      }
+    }
+  } guard{awaiting_auth, auth_slice, ready, stream, t};
   if (!t.open())
     throw std::runtime_error("ADB open failed");
   std::string banner = "host::features=shell_v2;";
@@ -140,7 +158,8 @@ void AdbConnection::connect(int ms, int auth_ms) {
     }
     auto p = receive();
     if (p.command == A_STLS) {
-      if (tls || p.arg0 != kStlsVersion || p.arg1 || !p.data.empty()) {
+      if (tls || signed_once || pubkey_sent || p.arg0 != kStlsVersion ||
+          p.arg1 || !p.data.empty()) {
         t.close();
         throw std::runtime_error("ADB invalid/repeated STLS");
       }
@@ -159,11 +178,16 @@ void AdbConnection::connect(int ms, int auth_ms) {
     if (p.command == A_CNXN) {
       if (!p.arg1)
         throw std::runtime_error("invalid maxdata");
+      if (awaiting_auth && cancel_requested()) {
+        throw std::runtime_error(
+            "ADB authorization cancelled: 已取消等待授权");
+      }
       maxdata = std::min<uint32_t>(p.arg1, 4096);
       awaiting_auth = false;
       auth_slice = false;
       ready = true;
       emit(HandshakeEvent::Connected);
+      guard.ok = true;
       return;
     }
     if (p.command != A_AUTH || p.arg0 != AUTH_TOKEN || p.data.size() != 20)
