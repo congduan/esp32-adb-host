@@ -45,14 +45,16 @@ M3a 实现范围、源码核对与待真机验证项见 [M3a 实现说明](docs/
 
 M3 首次授权提示 UI 实现范围、取消收口与验证边界见 [M3 首次授权提示 UI 实现说明](docs/m3-auth-notes.md)。
 
-## M4 — 操作面板与文件（🟡 M4a/M4b/M4c 软件与构建通过，真机待验证）
+## M4 — 操作面板与文件（🟡 M4a/M4b/M4c/M4d 软件与构建通过，真机待验证）
 
 - ✅ 快捷命令（`getprop`、`pm list packages`、`settings get/put/delete`、`am force-stop`）与结果展示（M4a 含审查修复轮：软件/构建通过，真机待验证）
 - ✅ sync 文件 push/pull（TF 卡选择）（M4b：sync v1 流式传输、TF 卡 SPI3 FATFS 挂载与降级、文件传输任务/进度/取消、Files 页与字符键盘、console `pull/push/files`；主机测试与固件构建通过，真机待验证）
 - ✅ 设备能力协商：解析设备 CNXN banner 的 `features=` 列表；无 `shell_v2` 时 shell 退回 `shell:`（纯文本模式，无独立 exit/stderr）；host banner 只广告确实支持的特性（M4c：软件/构建通过，真机待验证）
-- ⬜ 传输包长：CNXN `maxdata` 4KiB → 64KiB（有 `shell_v2` 才放大，老设备保持 4KiB），sync DATA 分块同步放大（受协商 maxdata 约束），缓冲走 PSRAM
+- ✅ 传输包长：CNXN `maxdata` 4KiB → 64KiB（有 `shell_v2` 才放大，老设备保持 4KiB），sync DATA 分块同步放大（受协商 maxdata 约束），缓冲走 PSRAM（M4d：软件/构建通过，真机待验证，未做真机验证）
 - ⬜ 视觉打磨（圆屏设计规范，触控 ≥48dp，动效克制）
 - ⬜ 设置页（AP SSID/密码、快捷命令编辑）——M4b 未包含
+
+M4d 实现范围、AOSP 对照、双轨规则与 PSRAM 缓冲路径见 [M4d 实现说明](docs/m4d-notes.md)；勾选仅表示主机测试与固件构建通过，未做真机验证。
 
 M4c 实现范围、参考源码对照、纯文本退回语义与验证边界见 [M4c 实现说明](docs/m4c-notes.md)；勾选仅表示主机测试与固件构建通过，未做真机验证。
 

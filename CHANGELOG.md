@@ -53,6 +53,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- 64 KiB transfer payload (M4d): host `A_CNXN` advertises `arg1 = 65536`
+  while the banner text stays under `MAX_PAYLOAD_V1` (4096 B); effective
+  `maxdata` is raised to `min(device arg1, 64 KiB)` only when the device banner
+  advertises `shell_v2`, otherwise it stays at 4096 B; `sync_push`/`sync_pull`
+  accept a configurable chunk (clamped to `SYNC_DATA_MAX` = 64 KiB and derived
+  from the negotiated maxdata) backed by a PSRAM scratch buffer at the ESP-IDF
+  boundary, with `adb_core` remaining ESP-IDF-free (software/firmware build
+  passed, hardware validation pending).
 - Device feature negotiation (M4c): parse the device `A_CNXN` banner
   `features=` list, gate `shell,v2,raw:` on `shell_v2`, and fall back to plain
   `shell:` (raw stdout, exit code unknown) otherwise; host banner advertises
