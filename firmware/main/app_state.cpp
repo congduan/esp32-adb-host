@@ -1536,6 +1536,14 @@ void DeviceManager::do_file(const FileRequest &req, uint32_t seq) {
             adb::SyncTransferOptions::for_maxdata(conn->effective_maxdata());
         PsramScratch scratch(sync_opts.chunk_size);
         sync_opts.scratch = scratch.view();
+        // Never let a failed PSRAM allocation fall back to a 64 KiB vector on
+        // the internal heap (only ~131 KiB DIRAM left): drop to the 4 KiB
+        // track and log instead.
+        if (sync_opts.chunk_size > adb::kMaxDataV1 && !scratch.ptr) {
+          ESP_LOGW(TAG, "PSRAM scratch alloc failed (%u B), falling back to 4 KiB chunks",
+                   unsigned(sync_opts.chunk_size));
+          sync_opts.chunk_size = adb::kMaxDataV1;
+        }
         try {
           if (req.kind == FileKind::Pull) {
             adb::SyncStat st;

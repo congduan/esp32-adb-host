@@ -38,6 +38,7 @@ void AdbConnection::transfer(uint8_t *b, size_t n, bool wr) {
     if (slicing && cancel_requested()) {
       ready = stream = false;
       device_banner = BannerInfo{};
+      maxdata = kMaxDataV1;
       awaiting_auth = false;
       auth_slice = false;
       t.close();
@@ -51,6 +52,7 @@ void AdbConnection::transfer(uint8_t *b, size_t n, bool wr) {
       if (d <= 0) {
         ready = stream = false;
         device_banner = BannerInfo{};
+        maxdata = kMaxDataV1;
         awaiting_auth = false;
         auth_slice = false;
         t.close();
@@ -72,6 +74,7 @@ void AdbConnection::transfer(uint8_t *b, size_t n, bool wr) {
     if (r <= 0 || size_t(r) > n) {
       ready = stream = false;
       device_banner = BannerInfo{};
+      maxdata = kMaxDataV1;
       t.close();
       if (slicing && cancel_requested()) {
         awaiting_auth = false;
@@ -99,7 +102,9 @@ Packet AdbConnection::receive() {
   Bytes b(24);
   transfer(b.data(), 24, false);
   auto n = get32(b.data() + 12);
-  if (n > MAX_PAYLOAD || get32(b.data() + 20) != (get32(b.data()) ^ 0xffffffff))
+  // Our A_CNXN advertises kMaxDataV2 as the receive budget; align with AOSP
+  // check_header(), which rejects data_length > the peer's max_payload.
+  if (n > kMaxDataV2 || get32(b.data() + 20) != (get32(b.data()) ^ 0xffffffff))
     throw std::runtime_error("ADB invalid header");
   b.resize(24 + n);
   if (n)

@@ -551,10 +551,12 @@ int main() {
   // the negotiated A_WRTE maxdata.
   {
     check(sync_chunk_size(0) == 8192);
+    check(sync_chunk_size(1) == 1);
     check(sync_chunk_size(4096) == 4096);
     check(sync_chunk_size(65536) == 65536);
     check(sync_chunk_size(70000) == 65536);
     check(sync_chunk_size(1024 * 1024) == 65536);
+    check(SyncTransferOptions::for_maxdata(0).chunk_size == 4096);
     check(SyncTransferOptions::for_maxdata(4096).chunk_size == 4096);
     check(SyncTransferOptions::for_maxdata(65536).chunk_size == 65536);
     check(SyncTransferOptions::for_maxdata(1024 * 1024).chunk_size == 65536);
@@ -620,5 +622,42 @@ int main() {
     check(roundtrip(65537, small) == 2);
     // Legacy 4 KiB maxdata keeps 4 KiB DATA chunks.
     check(roundtrip(9000, SyncTransferOptions::for_maxdata(4096)) == 3);
+    // Prove the caller-owned scratch is actually written (not ignored), and
+    // that an undersized buffer is never touched or overrun.
+    {
+      Bytes data(65537);
+      for (size_t i = 0; i < data.size(); ++i)
+        data[i] = uint8_t(i * 31 + 11);
+      Bytes hot(65536, 0xcc);
+      SyncTransferOptions with_scratch =
+          SyncTransferOptions::for_maxdata(65536, {hot.data(), hot.size()});
+      MemChannel ch;
+      ch.feed(frame_bytes(OKAY, 0));
+      MemSource src(data);
+      auto res = sync_push(ch, "/sdcard/esp32-adb/f", src, 0644, 0, nullptr,
+                           nullptr, with_scratch);
+      check(res.ok && res.bytes == data.size());
+      // Two reads into the same buffer: the second overwrites byte 0 only.
+      check(hot[0] == data[65536] && hot[1] == data[1] &&
+            hot[65535] == data[65535]);
+      Bytes tiny(1024, 0xdd);
+      SyncTransferOptions undersized =
+          SyncTransferOptions::for_maxdata(65536, {tiny.data(), tiny.size()});
+      MemChannel ch2;
+      ch2.feed(frame_bytes(OKAY, 0));
+      MemSource src2(data);
+      auto res2 = sync_push(ch2, "/sdcard/esp32-adb/f", src2, 0644, 0, nullptr,
+                            nullptr, undersized);
+      check(res2.ok && res2.bytes == data.size());
+      check(tiny == Bytes(1024, 0xdd));
+      auto d2 = parse_frames(ch2.out);
+      size_t frames = 0;
+      for (auto &f : d2.frames)
+        if (f.id == DATA) {
+          ++frames;
+          check(f.data.size() <= 65536);
+        }
+      check(frames == 2);
+    }
   }
 }

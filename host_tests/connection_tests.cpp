@@ -149,6 +149,7 @@ public:
   }
   size_t uploaded = 0, write_packets = 0;
   uint32_t host_maxdata = 0;
+  void push_raw(Packet p) { queue(std::move(p)); }
   uint32_t cnxn_maxdata = 4096;
   std::vector<Bytes> uploads;
   int pubkey_writes = 0;
@@ -853,5 +854,107 @@ int main() {
       threw = true;
     }
     check(threw);
+  }
+  // Device arg1 = 0 is rejected; huge values clamp instead of overflowing.
+  {
+    FakeTransport t(key, false);
+    t.cnxn_maxdata = 0;
+    AdbConnection c(t, key);
+    bool threw = false;
+    try {
+      c.connect();
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    check(threw && !c.is_ready());
+    check(c.effective_maxdata() == 4096);
+  }
+  {
+    FakeTransport t(key, false);
+    t.cnxn_maxdata = 0xffffffffu;
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.is_ready() && c.effective_maxdata() == kMaxDataV2);
+    c.disconnect();
+  }
+  // A non-shell_v2 device asking for less than 4 KiB stays at its own value.
+  {
+    FakeTransport t(key, false);
+    t.cnxn_maxdata = 2048;
+    t.cnxn_banner = "device::features=cmd;";
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.effective_maxdata() == 2048);
+    c.disconnect();
+  }
+  // Reconnect on the same object: a 64 KiB session followed by a non-v2
+  // device must not retain the enlarged maxdata.
+  {
+    FakeTransport t(key, false);
+    t.cnxn_maxdata = 65536;
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.effective_maxdata() == 65536);
+    c.disconnect();
+    t.cnxn_maxdata = 65536;
+    t.cnxn_banner = "device::features=cmd;";
+    c.connect();
+    check(c.effective_maxdata() == 4096);
+    c.disconnect();
+  }
+  // Non-shell_v2 device that advertises 64 KiB: our writes stay at 4 KiB.
+  {
+    FakeTransport t(key, false, true);
+    t.cnxn_maxdata = 65536;
+    t.cnxn_banner = "device::features=cmd;";
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.effective_maxdata() == 4096);
+    c.open_stream("sync:");
+    Bytes payload(9000, 'x');
+    c.write_stream(payload);
+    check(t.uploads.size() == 3);
+    check(t.uploads[0].size() == 4096 && t.uploads[1].size() == 4096 &&
+          t.uploads[2].size() == 808);
+    check(c.read_stream() == Bytes{'i'});
+    c.close_stream();
+  }
+  // Transport failure after 64 KiB negotiation clears ready and resets
+  // maxdata back to 4 KiB (no stale enlarged value when !ready).
+  {
+    FakeTransport t(key, false, true);
+    t.cnxn_maxdata = 65536;
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.is_ready() && c.effective_maxdata() == 65536);
+    c.open_stream("sync:");
+    check(c.read_stream() == Bytes{'i'});
+    bool threw = false;
+    try {
+      c.read_stream();
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    check(threw && !c.is_ready() && c.effective_maxdata() == 4096);
+  }
+  // A peer packet larger than our advertised 64 KiB receive budget is
+  // rejected at the header check.
+  {
+    FakeTransport t(key, false, true);
+    t.cnxn_maxdata = 65536;
+    AdbConnection c(t, key);
+    c.connect();
+    c.open_stream("sync:");
+    check(c.read_stream() == Bytes{'i'});
+    t.push_raw({A_WRTE, 1, 2, Bytes(65536 + 1, 'z')});
+    bool threw = false;
+    try {
+      c.read_stream();
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    check(threw);
+    c.disconnect();
+    check(c.effective_maxdata() == 4096);
   }
 }

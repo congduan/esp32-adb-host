@@ -167,6 +167,8 @@ size_t sync_chunk_size(size_t requested) {
 }
 SyncTransferOptions SyncTransferOptions::for_maxdata(uint32_t maxdata,
                                                      SyncBuffer scratch) {
+  if (!maxdata)
+    return {kMaxDataV1, scratch};
   return {sync_chunk_size(maxdata), scratch};
 }
 namespace {
@@ -397,6 +399,10 @@ SyncResult sync_push(SyncChannel &ch, const std::string &remote_path,
     }
     int n = src.read(buf.data(), buf.size());
     if (n < 0) {
+      res.error = "local read failed";
+      return res;
+    }
+    if (size_t(n) > buf.size()) {
       res.error = "local read failed";
       return res;
     }
