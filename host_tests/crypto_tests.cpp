@@ -42,7 +42,7 @@ int main() {
   check(mbedtls_pk_get_bitlen(&crt.pk) == 2048);
   check(!test_rsa_pkcs1_verify(mbedtls_pk_rsa(crt.pk), MBEDTLS_MD_SHA1, token.data(), 20,
                                sig.data()));
-  check(crt.ca_istrue && crt.version == 3);
+  check(crt.MBEDTLS_PRIVATE(ca_istrue) && crt.version == 3);
   check(std::string(dn).find("C=US") != std::string::npos);
   check(std::string(dn).find("O=Android") != std::string::npos);
   check(crt.serial.len == 1 && crt.serial.p[0] == 1);
