@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-label="Architecture">
+  <defs>
+    <style>
+      .h1 { font: 700 26px ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .h2 { font: 700 17px ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .b  { font: 400 13.5px ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #aab3c5; }
+      .s  { font: 400 12px ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #8b95a8; }
+      .m  { font: 500 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #93c5fd; }
+      .chip { fill: #1b2434; stroke: #2d3a4f; stroke-width: 1; }
+      .box  { fill: #111827; stroke: #263349; stroke-width: 1.5; }
+      .blue { stroke: #4c8dff; }
+      .green{ stroke: #34c759; }
+      .orange{ stroke: #ff9f0a; }
+      .purple{ stroke: #bf5af2; }
+      .teal { stroke: #2dd4bf; }
+      .arrow { stroke: #6b7a90; stroke-width: 2; fill: none; marker-end: url(#a); }
+    </style>
+    <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L9,3 z" fill="#6b7a90"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="760" rx="18" fill="#0b0e14"/>
+  <text x="40" y="50" class="h1">ESP32 ADB Host — architecture</text>
+  <text x="40" y="78" class="b">Portable C++17 ADB stack on ESP-IDF 5.5 · host-testable core · LVGL 9 UI · USB-OTG + Wi-Fi transports</text>
+
+  <!-- ESP32 device container -->
+  <rect x="30" y="100" width="800" height="624" rx="16" fill="#0d1320" stroke="#22314a" stroke-width="1.5"/>
+  <text x="52" y="132" class="h2">ESP32-S3 device (firmware/)</text>
+
+  <!-- Row A -->
+  <rect x="52" y="150" width="378" height="124" rx="12" class="box blue"/>
+  <text x="70" y="176" class="h2">ui · LVGL 9 (480×480 round)</text>
+  <text x="70" y="202" class="b">Device list · Device detail</text>
+  <text x="70" y="222" class="b">Shell output · QR pairing</text>
+  <text x="70" y="242" class="b">Touch + keypad overlays</text>
+  <text x="70" y="262" class="m">components/ui</text>
+
+  <rect x="448" y="150" width="360" height="124" rx="12" class="box blue"/>
+  <text x="466" y="176" class="h2">app · firmware/main</text>
+  <text x="466" y="202" class="b">DeviceManager state machine</text>
+  <text x="466" y="222" class="b">UART0 console · KeyStore (NVS)</text>
+  <text x="466" y="242" class="b">PairingManager (QR + mDNS)</text>
+  <text x="466" y="262" class="m">worker tasks · mutex snapshots</text>
+
+  <!-- Row B -->
+  <rect x="52" y="292" width="756" height="140" rx="12" class="box green"/>
+  <text x="70" y="318" class="h2">adb_core · pure C++17 — no ESP-IDF headers, tested on Linux</text>
+  <g>
+    <rect x="70" y="332" width="104" height="30" rx="8" class="chip"/><text x="82" y="352" class="m">Framing</text>
+    <rect x="184" y="332" width="136" height="30" rx="8" class="chip"/><text x="196" y="352" class="m">RSA-2048 AUTH</text>
+    <rect x="330" y="332" width="98" height="30" rx="8" class="chip"/><text x="342" y="352" class="m">Shell v2</text>
+    <rect x="438" y="332" width="90" height="30" rx="8" class="chip"/><text x="450" y="352" class="m">Sync v1</text>
+    <rect x="538" y="332" width="132" height="30" rx="8" class="chip"/><text x="550" y="352" class="m">SPAKE2 · GCM</text>
+    <rect x="680" y="332" width="112" height="30" rx="8" class="chip"/><text x="692" y="352" class="m">Pairing</text>
+  </g>
+  <text x="70" y="386" class="b">AdbConnection · shell v2 codec · sync SEND/RECV</text>
+  <text x="70" y="406" class="b">pairing_connection (SPAKE2_MSG ⇄ PEER_INFO)</text>
+  <text x="70" y="424" class="m">components/adb_core</text>
+
+  <!-- Row C -->
+  <rect x="52" y="448" width="378" height="124" rx="12" class="box orange"/>
+  <text x="70" y="474" class="h2">adb_usb · USB-OTG host</text>
+  <text x="70" y="500" class="b">usb_host: enumerate ADB interface</text>
+  <text x="70" y="520" class="b">class ff / 42 / 01 · bulk IN/OUT</text>
+  <text x="70" y="540" class="b">RSA auth over USB</text>
+  <text x="70" y="560" class="m">components/adb_usb</text>
+
+  <rect x="448" y="448" width="360" height="124" rx="12" class="box orange"/>
+  <text x="466" y="474" class="h2">adb_wifi · SoftAP / STA + mDNS</text>
+  <text x="466" y="500" class="b">DHCP leases · TCP transport</text>
+  <text x="466" y="520" class="b">_adb-tls-pairing / -connect browse</text>
+  <text x="466" y="540" class="b">TLS 1.3 transport (M3b)</text>
+  <text x="466" y="560" class="m">components/adb_wifi</text>
+
+  <!-- Row D -->
+  <rect x="52" y="590" width="378" height="118" rx="12" class="box teal"/>
+  <text x="70" y="616" class="h2">board · CO5300 / CST9220</text>
+  <text x="70" y="642" class="b">QSPI AMOLED 480×480 · I²C touch</text>
+  <text x="70" y="662" class="b">AXP2101 PMIC power rails</text>
+  <text x="70" y="682" class="b">Pin map + panel init table</text>
+  <text x="70" y="698" class="m">components/board</text>
+
+  <rect x="448" y="590" width="360" height="118" rx="12" class="box purple"/>
+  <text x="466" y="616" class="h2">ESP-IDF 5.5.5 runtime</text>
+  <text x="466" y="642" class="b">esp_lcd · usb_host · esp_wifi</text>
+  <text x="466" y="662" class="b">mbedTLS 3.6 · NVS · FreeRTOS</text>
+  <text x="466" y="682" class="b">esp_timer · LVGL managed</text>
+  <text x="466" y="698" class="m">ESP32-S3 · 16 MB flash / 8 MB PSRAM</text>
+
+  <!-- Phone -->
+  <rect x="910" y="310" width="258" height="196" rx="14" fill="#0d1320" stroke="#2dd4bf" stroke-width="1.5"/>
+  <text x="932" y="342" class="h2">Android phone</text>
+  <text x="932" y="372" class="b">adbd daemon</text>
+  <text x="932" y="394" class="b">USB function</text>
+  <text x="932" y="416" class="b">Wireless debugging</text>
+  <text x="932" y="438" class="b">(pairing + TLS)</text>
+  <text x="932" y="478" class="m">smartphone</text>
+
+  <!-- Arrows (no labels on the line) -->
+  <path d="M830 470 C 868 470, 884 420, 910 392" class="arrow"/>
+  <path d="M830 548 C 868 548, 888 500, 910 472" class="arrow"/>
+
+  <!-- Captions -->
+  <text x="910" y="536" class="s">USB-OTG: D+/D− + 5 V VBUS</text>
+  <text x="910" y="556" class="s">Wi-Fi: SoftAP → TCP / TLS</text>
+
+  <text x="40" y="744" class="s">Host tests: cmake -S host_tests -B host_tests/build &amp;&amp; ctest  ·  CI: GitHub Actions — host tests + ESP-IDF build</text>
+</svg>

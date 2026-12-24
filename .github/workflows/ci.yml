@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: Host tests (Linux / mbedTLS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake make g++ pkg-config libmbedtls-dev
+
+      - name: Configure
+        run: cmake -S host_tests -B host_tests/build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build host_tests/build -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir host_tests/build --output-on-failure
+
+  firmware:
+    name: Firmware build (ESP32-S3 / ESP-IDF v5.5.5)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$IDF_PATH/export.sh"
+          cd firmware
+          idf.py set-target esp32s3
+          idf.py build
+          idf.py size | tee size.txt
+
+      - name: Package flashable images
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd firmware/build
+          python -m esptool --chip esp32s3 merge_bin \
+            -o esp32-adb-host-merged.bin \
+            --flash_mode dio --flash_freq 80m --flash_size 16MB @flash_args
+          mkdir -p dist
+          cp esp32_adb_host.bin            dist/esp32_adb_host.bin
+          cp bootloader/bootloader.bin     dist/bootloader.bin
+          cp partition_table/partition-table.bin dist/partition-table.bin
+          cp flash_args                    dist/flash_args
+          cp esp32-adb-host-merged.bin     dist/esp32-adb-host-merged.bin
+          (cd dist && sha256sum *.bin flash_args > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32s3
+          path: |
+            firmware/build/dist/
+            firmware/size.txt
+          retention-days: 30

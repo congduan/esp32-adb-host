@@ -1,0 +1,54 @@
+name: Bug report
+description: Something is broken or does not behave as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! For hardware issues, the UART0 console log and your
+        wiring details are the most useful evidence.
+  - type: input
+    id: version
+    attributes:
+      label: Firmware version / commit
+      placeholder: "v0.1.0 or commit SHA"
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport
+      options:
+        - USB-OTG
+        - Wi-Fi (plain TCP / adb tcpip 5555)
+        - Wi-Fi wireless debugging (TLS / pairing)
+        - Not transport related (build / UI / docs)
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Board and phone
+      placeholder: "Waveshare ESP32-S3-Touch-AMOLED-2.16; Pixel 8 / Android 15"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you do, what did you expect, what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / screenshots
+      description: Console output (UART0, 115200 baud), `idf.py build` output, or a photo of the screen.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues first
+          required: true
+        - label: I am not reporting a security vulnerability (see SECURITY.md)
+          required: true

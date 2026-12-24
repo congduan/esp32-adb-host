@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 ADB Host — a pocket-sized ADB host on ESP32-S3</title>
+<meta name="description" content="ESP32 ADB Host: USB-OTG & Wi-Fi ADB host on ESP32-S3 with a round touch screen. C++17 port of AOSP adb protocol, LVGL 9 UI, SPAKE2 pairing.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%230b0e14' stroke='%234c8dff' stroke-width='5'/%3E%3Ctext x='32' y='40' text-anchor='middle' font-family='monospace' font-size='20' fill='%2334c759'%3Eadb%3C/text%3E%3C/svg%3E">
+<style>
+  :root { --bg:#0b0e14; --panel:#0d1320; --border:#22314a; --text:#e6edf3; --muted:#9ba3b4; --blue:#4c8dff; --green:#34c759; --orange:#ff9f0a; }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin:0; background:var(--bg); color:var(--text); font: 16px/1.65 ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+  header { padding: 40px 0 8px; }
+  .banner { display:block; width:100%; height:auto; border-radius: 18px; }
+  .badges { display:flex; flex-wrap:wrap; gap:8px; margin: 20px 0 8px; }
+  .badge { font-size:12.5px; padding:4px 10px; border-radius:999px; border:1px solid var(--border); background:var(--panel); color:var(--muted); }
+  .badge b { color: var(--text); font-weight:600; }
+  h1 { font-size: 34px; line-height:1.2; margin: 22px 0 8px; letter-spacing:-0.5px; }
+  h2 { font-size: 24px; margin: 56px 0 14px; letter-spacing:-0.3px; }
+  h3 { font-size: 17px; margin: 0 0 8px; }
+  p.lead { color: var(--muted); font-size: 18px; margin: 0 0 18px; max-width: 780px; }
+  .cta { display:flex; flex-wrap:wrap; gap:12px; margin: 22px 0 8px; }
+  .btn { display:inline-block; padding: 12px 20px; border-radius: 10px; font-weight: 600; border: 1px solid var(--border); color: var(--text); background: var(--panel); }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #07101f; }
+  .btn:hover { text-decoration:none; transform: translateY(-1px); }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; margin-top: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
+  .card p { color: var(--muted); margin: 0; font-size: 14.5px; }
+  .card .k { font: 500 13px ui-monospace, SFMono-Regular, Menlo, monospace; color: #93c5fd; display:block; margin-bottom:8px; }
+  .arch { width:100%; border-radius: 14px; border: 1px solid var(--border); margin-top: 14px; }
+  pre { background: #070b12; border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; overflow-x:auto; font: 13.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color:#cbd5e1; }
+  .status { width:100%; border-collapse: collapse; margin-top: 14px; font-size: 14.5px; }
+  .status th, .status td { text-align:left; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .status th { color: var(--muted); font-weight: 500; }
+  .ok { color: var(--green); } .wip { color: var(--orange); } .todo { color: var(--muted); }
+  footer { border-top: 1px solid var(--border); margin-top: 72px; padding: 28px 0 48px; color: var(--muted); font-size: 14px; }
+  .nav { display:flex; gap: 18px; flex-wrap:wrap; font-size:14.5px; margin-top: 8px; }
+  code.inline { background: var(--panel); border:1px solid var(--border); border-radius:6px; padding: 1px 6px; font-size: 13px; }
+</style>
+</head>
+<body>
+
+<header class="wrap">
+  <img class="banner" src="assets/banner.svg" alt="ESP32 ADB Host banner">
+  <div class="badges">
+    <span class="badge"><b>ESP-IDF</b> v5.5.5</span>
+    <span class="badge"><b>C++17</b></span>
+    <span class="badge"><b>LVGL 9</b> touch UI</span>
+    <span class="badge"><b>Apache-2.0</b></span>
+    <span class="badge"><b>USB-OTG</b> + <b>Wi-Fi</b></span>
+  </div>
+  <h1>A pocket-sized ADB host on ESP32-S3.</h1>
+  <p class="lead">Turn an ESP32-S3 board with a round AMOLED touch screen into a standalone Android Debug Bridge host — no PC, no phone-side app. Tap a device to connect, run shell, pair over QR code.</p>
+  <div class="cta">
+    <a class="btn primary" href="https://github.com/congduan/esp32-adb-host/releases">Download firmware</a>
+    <a class="btn" href="https://github.com/congduan/esp32-adb-host">View on GitHub</a>
+    <a class="btn" href="https://github.com/congduan/esp32-adb-host/blob/main/docs/flashing.md">Flashing guide</a>
+  </div>
+  <nav class="nav">
+    <a href="#features">Features</a><a href="#architecture">Architecture</a><a href="#flash">Quick start</a><a href="#status">Status</a><a href="#docs">Docs</a>
+  </nav>
+</header>
+
+<main class="wrap">
+
+  <h2 id="features">Features</h2>
+  <div class="grid">
+    <div class="card"><span class="k">adb_core · AOSP port</span><p>24-byte ADB framing, CNXN/A_AUTH/OPEN/WRTE/CLSE, RSA-2048 auth, shell v2, sync v1 — pure C++17, host-tested on Linux.</p></div>
+    <div class="card"><span class="k">USB-OTG host</span><p>ESP32-S3 native USB enumerates the ADB interface (ff/42/01), bulk IN/OUT and RSA auth. Needs external 5 V VBUS.</p></div>
+    <div class="card"><span class="k">Wi-Fi + SoftAP</span><p>Phone joins the built-in <code class="inline">esp32-adb</code> access point — no router needed. DHCP lease discovery and mDNS browsing for wireless debugging.</p></div>
+    <div class="card"><span class="k">QR pairing</span><p>Displays <code class="inline">WIFI:T:ADB;S:studio-…;P:…;;</code> for Android's “Pair device with QR code” flow, with a 6-digit code fallback.</p></div>
+    <div class="card"><span class="k">Touch UI · LVGL 9</span><p>Device list, device detail with key fingerprint and port keypad, shell output with preset commands, QR pairing screen — on a 480×480 round AMOLED.</p></div>
+    <div class="card"><span class="k">SPAKE2 pairing</span><p>Port of BoringSSL <code class="inline">spake25519.cc</code> + AES-128-GCM + HKDF-SHA256 and the pairing protocol — verified by host tests.</p></div>
+  </div>
+
+  <h2 id="architecture">Architecture</h2>
+  <img class="arch" src="assets/architecture.svg" alt="Architecture diagram">
+
+  <h2 id="flash">Quick start</h2>
+  <p class="lead">Flash one file and you're running. Hold <b>BOOT</b> while resetting to enter download mode (the native USB port is used as a USB-OTG host by the firmware).</p>
+  <pre># single merged image at 0x0 (or use https://espressif.github.io/esptool-js/)
+python -m esptool --chip esp32s3 -p /dev/ttyACM0 -b 460800 \
+  write_flash 0x0 esp32-adb-host-merged.bin
+
+# from source — Linux host tests
+cmake -S host_tests -B host_tests/build &amp;&amp; cmake --build host_tests/build -j
+ctest --test-dir host_tests/build --output-on-failure
+
+# from source — firmware (ESP-IDF v5.5.5, target esp32s3)
+cd firmware &amp;&amp; idf.py set-target esp32s3 &amp;&amp; idf.py build</pre>
+
+  <h2 id="status">Project status</h2>
+  <table class="status">
+    <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
+    <tr><td>M1</td><td>ESP-IDF skeleton · adb_core protocol + RSA auth · board/UI · USB &amp; Wi-Fi skeletons</td><td class="ok">Done</td></tr>
+    <tr><td>M2</td><td>NVS key store · SoftAP discovery · real TCP → CNXN/A_AUTH → shell · real UI</td><td class="ok">Done</td></tr>
+    <tr><td>M3a</td><td>SPAKE2 + pairing protocol (host-tested) · QR pairing screen · mDNS browse</td><td class="ok">Done</td></tr>
+    <tr><td>M3b</td><td>TLS 1.3 transport · client certs · end-to-end wireless pairing + TLS connect</td><td class="wip">In progress</td></tr>
+    <tr><td>M4</td><td>Quick actions · sync file push/pull · visual polish · settings</td><td class="todo">Planned</td></tr>
+    <tr><td>M5</td><td>Stability · logs · CI/release hardening</td><td class="todo">Planned</td></tr>
+  </table>
+  <p style="color:var(--muted);font-size:14px;margin-top:12px">v0.1.0 is a developer preview: plaintext TCP works for devices with <code class="inline">adb tcpip 5555</code>; Android 11+ wireless debugging needs the M3b TLS integration.</p>
+
+  <h2 id="docs">Docs</h2>
+  <div class="grid">
+    <div class="card"><h3><a href="https://github.com/congduan/esp32-adb-host/blob/main/docs/flashing.md">Flashing</a></h3><p>Download mode, esptool CLI and web flasher, first boot.</p></div>
+    <div class="card"><h3><a href="https://github.com/congduan/esp32-adb-host/blob/main/docs/hardware.md">Hardware</a></h3><p>Pin map, CO5300 panel init, USB-OTG VBUS wiring.</p></div>
+    <div class="card"><h3><a href="https://github.com/congduan/esp32-adb-host/blob/main/ARCHITECTURE.md">Architecture</a></h3><p>Layers, transport abstraction, protocol contract, concurrency.</p></div>
+    <div class="card"><h3><a href="https://github.com/congduan/esp32-adb-host/blob/main/docs/aosp-port-map.md">AOSP port map</a></h3><p>Which AOSP files map to which module, protocol facts.</p></div>
+  </div>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <div>Apache License 2.0 © congduan · ADB protocol ported from AOSP <code class="inline">packages/modules/adb</code> · SPAKE2 from BoringSSL · QR by qrcodegen</div>
+  </div>
+</footer>
+
+</body>
+</html>

@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and the project follows [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- TLS 1.3 transport, client certificate generation and end-to-end wireless
+  debugging pairing over TLS (M3b, in progress).
+
+## [0.1.0] - 2026-12-24
+
+Developer preview. First tagged build of the ESP32-S3 ADB host firmware.
+
+### Added
+
+- **`adb_core`** — portable C++17 ADB host protocol layer (no ESP-IDF
+  dependencies; tested on Linux):
+  - 24-byte ADB packet framing, commands, checksums, stream state machine
+    (`CNXN` / `AUTH` / `OPEN` / `OKAY` / `WRTE` / `CLSE`)
+  - RSA-2048 `A_AUTH` token signing and Android public-key encoding, key
+    generation and PEM import/export, public-key fingerprint
+  - shell v2 protocol (`shell,v2,raw:`) with stdout/stderr/exit-code capture
+  - sync v1 frame codec + push/pull entry points
+  - SPAKE2 pairing auth (port of BoringSSL `spake25519.cc`), AES-128-GCM +
+    HKDF-SHA256, and the `pairing_connection` protocol (`SPAKE2_MSG` ⇄
+    `PEER_INFO`)
+- **Firmware** (ESP-IDF 5.5.5, target ESP32-S3):
+  - board support for Waveshare ESP32-S3-Touch-AMOLED-2.16 (CO5300 480×480
+    QSPI AMOLED, CST9220 touch, AXP2101)
+  - LVGL 9 touch UI: device list, device detail (port keypad, key fingerprint),
+    shell output screen with preset commands, QR pairing screen
+  - Wi-Fi SoftAP (`esp32-adb` / `12345678`), DHCP-lease discovery, TCP transport,
+    plaintext ADB connect (`adb tcpip 5555` devices)
+  - USB-OTG host skeleton: ADB interface (`ff/42/01`) enumeration, bulk
+    endpoints, `UsbAdbTransport` (hardware validation pending)
+  - first-boot RSA key generation + NVS storage, pairing manager with
+    `studio-xxxxxxxxxx` QR payload, mDNS browsing for `_adb-tls-pairing._tcp`
+    and `_adb-tls-connect._tcp`
+  - UART0 console: `devices`, `scan`, `wifi <ip> [port]`, `connect`, `shell`,
+    `disconnect`, `key info|regen`, `pair`, `paircode`, `mdns`, `pairstatus`
+- **Host test suite** (`host_tests/`, CMake + mbedTLS): protocol, crypto,
+  connection, pairing tests.
+- **CI**: GitHub Actions for host tests + ESP-IDF firmware build; tag-triggered
+  release with flashable images (`esp32-adb-host-merged.bin` and separate
+  bootloader/partition/app images) and `SHA256SUMS.txt`.
+
+### Known limitations
+
+- Wireless debugging on Android 11+ requires TLS + SPAKE2 pairing integration
+  (M3b) — plaintext TCP works only for devices where `adb tcpip 5555` was enabled.
+- USB-OTG host mode requires external 5 V VBUS and has not been validated on
+  hardware in this release.
+- Display/touch/SoftAP/mDNS paths are build-verified only; see
+  [ROADMAP.md](ROADMAP.md) for the hardware validation checklist.

@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build firmware and publish release
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$IDF_PATH/export.sh"
+          cd firmware
+          idf.py set-target esp32s3
+          idf.py build
+          idf.py size | tee size.txt
+
+      - name: Package flashable images
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd firmware/build
+          python -m esptool --chip esp32s3 merge_bin \
+            -o esp32-adb-host-merged.bin \
+            --flash_mode dio --flash_freq 80m --flash_size 16MB @flash_args
+          mkdir -p dist
+          cp esp32_adb_host.bin            dist/esp32_adb_host.bin
+          cp bootloader/bootloader.bin     dist/bootloader.bin
+          cp partition_table/partition-table.bin dist/partition-table.bin
+          cp flash_args                    dist/flash_args
+          cp esp32-adb-host-merged.bin     dist/esp32-adb-host-merged.bin
+          cp ../size.txt                   dist/size.txt
+          (cd dist && sha256sum *.bin flash_args > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: firmware/build/dist/*
+          generate_release_notes: true
+          append_body: true
+          body: |
+            ## Flashing
+
+            Pick **one** of the two images:
+
+            - `esp32-adb-host-merged.bin` — single image, flash at `0x0`.
+            - `bootloader.bin` + `partition-table.bin` + `esp32_adb_host.bin` — separate images
+              (offsets in `flash_args`; compatible with `write_flash @flash_args`).
+
+            See [docs/flashing.md](https://github.com/congduan/esp32-adb-host/blob/main/docs/flashing.md)
+            for web-flasher and CLI instructions. Hold **BOOT** while resetting if the board
+            does not expose a download port (the native USB port is used as USB-OTG host by
+            this firmware).
