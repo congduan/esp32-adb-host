@@ -70,6 +70,7 @@ struct ActionView {
   std::string text;
   std::string error;
   int exit_code = -1;
+  bool exit_known = false;
   bool truncated = false;
 };
 
@@ -79,6 +80,7 @@ struct ActionStatus {
   bool failed = false;
   uint32_t seq = 0;
   int exit_code = -1;
+  bool exit_known = false;
   ActionKind kind = ActionKind::DeviceInfo;
 };
 
@@ -122,6 +124,7 @@ struct ShellView {
   uint32_t seq = 0;
   std::string cmd, out, err, error;
   int exit_code = -1;
+  bool exit_known = false;
 };
 
 struct ShellStatus {
@@ -130,6 +133,7 @@ struct ShellStatus {
   bool failed = false;
   uint32_t seq = 0;
   int exit_code = -1;
+  bool exit_known = false;
 };
 
 struct KeyView {

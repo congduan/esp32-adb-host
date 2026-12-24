@@ -1009,19 +1009,25 @@ static void show_device(int id) {
 }
 
 // ---------- Quick actions screens ----------
+static const char *kExitUnknownText = "退出码未知（设备不支持 shell_v2）";
 static std::string action_error_text(const ActionView &av) {
   std::string e = av.error;
-  if (e.empty()) {
-    if (av.exit_code != 0)
-      e = "exit " + std::to_string(av.exit_code);
+  if (av.exit_known) {
+    if (e.empty()) {
+      if (av.exit_code != 0)
+        e = "exit " + std::to_string(av.exit_code);
+      return e;
+    }
+    if (av.exit_code != 0) {
+      std::string exit_text = "exit " + std::to_string(av.exit_code);
+      if (e != exit_text)
+        e += " (exit=" + std::to_string(av.exit_code) + ")";
+    }
     return e;
   }
-  if (av.exit_code >= 0) {
-    std::string exit_text = "exit " + std::to_string(av.exit_code);
-    if (e != exit_text)
-      e += " (exit=" + std::to_string(av.exit_code) + ")";
-  }
-  return e;
+  if (e.empty())
+    return kExitUnknownText;
+  return e + "（" + kExitUnknownText + "）";
 }
 static void act_info_clicked(lv_event_t *) { show_device_info(current_id); }
 static void act_packages_clicked(lv_event_t *) { show_packages(current_id); }
@@ -1478,7 +1484,9 @@ static void update_package_screen() {
           text = "失败: " + action_error_text(av);
           col = COL_ERR;
         } else {
-          text = "已停止 (exit=" + std::to_string(av.exit_code) + ")";
+          text = av.exit_known
+                     ? ("已停止 (exit=" + std::to_string(av.exit_code) + ")")
+                     : std::string("已停止（退出码未知）");
           col = COL_SUCCESS;
         }
         lv_obj_set_style_text_color(pd_status, lv_color_hex(col), 0);
@@ -1631,7 +1639,9 @@ static void update_setting_screen() {
           }
           if (set_status) {
             std::string text =
-                "修改成功 (exit=" + std::to_string(av.exit_code) + ")";
+                av.exit_known
+                    ? ("修改成功 (exit=" + std::to_string(av.exit_code) + ")")
+                    : std::string("修改成功（退出码未知）");
             lv_obj_set_style_text_color(set_status, lv_color_hex(COL_SUCCESS),
                                         0);
             lv_label_set_text(set_status, text.c_str());
@@ -1650,7 +1660,9 @@ static void update_setting_screen() {
             lv_label_set_text(set_value, "当前值: (已删除)");
           if (set_status) {
             std::string text =
-                "已删除 (exit=" + std::to_string(av.exit_code) + ")";
+                av.exit_known
+                    ? ("已删除 (exit=" + std::to_string(av.exit_code) + ")")
+                    : std::string("已删除（退出码未知）");
             lv_obj_set_style_text_color(set_status, lv_color_hex(COL_SUCCESS),
                                         0);
             lv_label_set_text(set_status, text.c_str());
@@ -2387,7 +2399,9 @@ static void update_shell_screen() {
         if (sv.err.back() != '\n')
           shell_log += "\n";
       }
-      shell_log += "[exit=" + std::to_string(sv.exit_code) + "]\n";
+      shell_log += sv.exit_known
+                       ? ("[exit=" + std::to_string(sv.exit_code) + "]\n")
+                       : (std::string("[") + kExitUnknownText + "]\n");
     }
     shell_log += "\n";
     if (shell_log.size() > 12000)
@@ -2410,7 +2424,9 @@ static void update_shell_screen() {
     else if (st.failed)
       lv_label_set_text(shell_status, "失败");
     else {
-      std::string s = "完成 exit=" + std::to_string(st.exit_code);
+      std::string s = st.exit_known
+                          ? ("完成 exit=" + std::to_string(st.exit_code))
+                          : "完成（退出码未知）";
       lv_label_set_text(shell_status, s.c_str());
     }
   }

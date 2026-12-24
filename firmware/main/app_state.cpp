@@ -577,6 +577,7 @@ bool DeviceManager::submit_shell(const std::string &cmd, uint32_t *seq_out) {
   shell.err.clear();
   shell.error.clear();
   shell.exit_code = -1;
+  shell.exit_known = false;
   ++shell.seq;
   if (seq_out)
     *seq_out = shell.seq;
@@ -635,6 +636,7 @@ ShellStatus DeviceManager::shell_status() const {
   s.failed = !shell.error.empty();
   s.seq = shell.seq;
   s.exit_code = shell.exit_code;
+  s.exit_known = shell.exit_known;
   return s;
 }
 static std::string action_title(ActionKind kind) {
@@ -754,6 +756,7 @@ ActionStatus DeviceManager::action_status() const {
   s.failed = action.failed;
   s.seq = action.seq;
   s.exit_code = action.exit_code;
+  s.exit_known = action.exit_known;
   s.kind = action.kind;
   return s;
 }
@@ -1208,6 +1211,7 @@ void DeviceManager::do_shell(const std::string &cmd, uint32_t seq) {
         shell.out = std::move(res.stdout_text);
         shell.err = std::move(res.stderr_text);
         shell.exit_code = res.exit_code;
+        shell.exit_known = res.exit_known;
         shell.error.clear();
       } else {
         shell.error = err;
@@ -1250,6 +1254,7 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
   bool ok = true;
   bool failed = false;
   int exit_code = -1;
+  bool exit_known = false;
   std::string err;
   if (!conn || !transport || !transport->is_connected()) {
     ok = false;
@@ -1261,6 +1266,7 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
       case ActionKind::DeviceInfo: {
         std::string stderr_all;
         int first_nonzero_exit = 0;
+        bool all_known = true;
         auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(15000);
         for (size_t i = 0; i < adb::kDeviceInfoKeyCount; ++i) {
@@ -1293,17 +1299,22 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
           auto r = adb::run_shell(*conn, cmd, remaining);
           result.pairs.emplace_back(adb::kDeviceInfoKeys[i],
                                     adb::trim(r.stdout_text));
-          if (r.exit_code != 0 && first_nonzero_exit == 0)
-            first_nonzero_exit = r.exit_code;
+          if (r.exit_known) {
+            if (r.exit_code != 0 && first_nonzero_exit == 0)
+              first_nonzero_exit = r.exit_code;
+          } else {
+            all_known = false;
+          }
           if (!r.stderr_text.empty())
             stderr_all += r.stderr_text;
         }
         if (ok) {
-          exit_code = first_nonzero_exit;
+          exit_known = all_known;
+          exit_code = exit_known ? first_nonzero_exit : -1;
           std::string se = adb::trim(stderr_all);
           if (!se.empty())
             err = se;
-          else if (exit_code != 0)
+          else if (exit_known && exit_code != 0)
             err = "exit " + std::to_string(exit_code);
         }
         break;
@@ -1314,10 +1325,11 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
         result.items = std::move(parsed.packages);
         result.truncated = parsed.truncated;
         exit_code = r.exit_code;
+        exit_known = r.exit_known;
         std::string se = adb::trim(r.stderr_text);
         if (!se.empty())
           err = se;
-        else if (exit_code != 0)
+        else if (exit_known && exit_code != 0)
           err = "exit " + std::to_string(exit_code);
         break;
       }
@@ -1331,10 +1343,11 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
         auto r = adb::run_shell(*conn, cmd, 10000);
         result.text = adb::trim(r.stdout_text);
         exit_code = r.exit_code;
+        exit_known = r.exit_known;
         std::string se = adb::trim(r.stderr_text);
         if (!se.empty())
           err = se;
-        else if (exit_code != 0)
+        else if (exit_known && exit_code != 0)
           err = "exit " + std::to_string(exit_code);
         break;
       }
@@ -1348,10 +1361,11 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
         auto r = adb::run_shell(*conn, cmd, 10000);
         result.text = adb::trim(r.stdout_text);
         exit_code = r.exit_code;
+        exit_known = r.exit_known;
         std::string se = adb::trim(r.stderr_text);
         if (!se.empty())
           err = se;
-        else if (exit_code != 0)
+        else if (exit_known && exit_code != 0)
           err = "exit " + std::to_string(exit_code);
         break;
       }
@@ -1365,10 +1379,11 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
         auto r = adb::run_shell(*conn, cmd, 10000);
         result.text = adb::trim(r.stdout_text);
         exit_code = r.exit_code;
+        exit_known = r.exit_known;
         std::string se = adb::trim(r.stderr_text);
         if (!se.empty())
           err = se;
-        else if (exit_code != 0)
+        else if (exit_known && exit_code != 0)
           err = "exit " + std::to_string(exit_code);
         break;
       }
@@ -1382,10 +1397,11 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
         auto r = adb::run_shell(*conn, cmd, 10000);
         result.text = adb::trim(r.stdout_text);
         exit_code = r.exit_code;
+        exit_known = r.exit_known;
         std::string se = adb::trim(r.stderr_text);
         if (!se.empty())
           err = se;
-        else if (exit_code != 0)
+        else if (exit_known && exit_code != 0)
           err = "exit " + std::to_string(exit_code);
         break;
       }
@@ -1399,7 +1415,7 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
       err = e.what();
     }
   }
-  failed = !ok || exit_code != 0 || !err.empty();
+  failed = !ok || (exit_known && exit_code != 0) || !err.empty();
   bool alive = transport && transport->is_connected();
   {
     std::lock_guard<std::mutex> g(lock);
@@ -1412,6 +1428,7 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
       action.text = std::move(result.text);
       action.error = err;
       action.exit_code = exit_code;
+      action.exit_known = exit_known;
       action.truncated = result.truncated;
     }
   }

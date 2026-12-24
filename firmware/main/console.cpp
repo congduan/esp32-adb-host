@@ -141,7 +141,10 @@ static void task(void *arg) {
               fputs(v.out.c_str(), stdout);
             if (!v.err.empty())
               printf("stderr: %s\n", v.err.c_str());
-            printf("exit=%d\n", v.exit_code);
+            if (v.exit_known)
+              printf("exit=%d\n", v.exit_code);
+            else
+              puts("exit unknown (device does not support shell_v2)");
           }
         }
       }
@@ -203,7 +206,10 @@ static void task(void *arg) {
           }
           if (!v.error.empty())
             printf("error: %s\n", v.error.c_str());
-          printf("exit=%d\n", v.exit_code);
+          if (v.exit_known)
+            printf("exit=%d\n", v.exit_code);
+          else
+            puts("exit unknown (device does not support shell_v2)");
         }
       }
     } else if (cmd == "pull") {
