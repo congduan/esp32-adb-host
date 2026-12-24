@@ -12,8 +12,8 @@ firmware/sdkconfig.old
 # Host tests
 host_tests/build/
 
-# AOSP reference checkout (fetched by tools/fetch-aosp-ref.sh)
-reference/aosp-adb/
+# Reference checkouts (fetched by tools/fetch-aosp-ref.sh; never committed)
+reference/
 
 # misc
 .DS_Store
