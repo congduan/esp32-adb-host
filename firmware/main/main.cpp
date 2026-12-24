@@ -27,7 +27,7 @@ extern "C" void app_main() {
   static DeviceManager manager;
   manager.start(&keys);
   static PairingManager pairing;
-  pairing.start(&manager);
+  pairing.start(&manager, &keys);
   console_start(manager, pairing);
   wifi_start();
   usb_start(usb_changed, &manager);

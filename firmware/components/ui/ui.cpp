@@ -771,6 +771,13 @@ static void update_pair_screen() {
              std::to_string(snap.peer_port);
       color = COL_SUCCESS;
       break;
+    case PairingState::Pairing:
+      text = "配对中...";
+      break;
+    case PairingState::Paired:
+      text = "配对成功 " + snap.device_guid;
+      color = COL_SUCCESS;
+      break;
     case PairingState::Error:
       text = snap.error.empty() ? "配对失败" : snap.error;
       color = COL_ERR;

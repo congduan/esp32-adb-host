@@ -1,16 +1,18 @@
 #include "key_store.h"
+
+#include <stdexcept>
+
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
-#include <stdexcept>
 namespace {
-constexpr const char *NS = "adb_host";
-constexpr const char *KEY = "key";
-constexpr const char *TAG = "key";
-} // namespace
-void KeyStore::task_entry(void *arg) {
-  static_cast<KeyStore *>(arg)->run();
+constexpr const char* NS = "adb_host";
+constexpr const char* KEY = "key";
+constexpr const char* TAG = "key";
+}  // namespace
+void KeyStore::task_entry(void* arg) {
+  static_cast<KeyStore*>(arg)->run();
   vTaskDelete(nullptr);
 }
 void KeyStore::start() {
@@ -18,6 +20,18 @@ void KeyStore::start() {
   if (!started_.compare_exchange_strong(expected, true))
     return;
   xTaskCreate(task_entry, "keys", 12288, this, 1, &task_);
+}
+std::string KeyStore::cert_pem() const {
+  std::lock_guard<std::mutex> g(lock);
+  return ready_ ? cert_ : std::string();
+}
+bool KeyStore::identity(std::string& cert, std::string& pem) const {
+  std::lock_guard<std::mutex> g(lock);
+  if (!ready_)
+    return false;
+  cert = cert_;
+  pem = pem_;
+  return true;
 }
 bool KeyStore::ready() const {
   std::lock_guard<std::mutex> g(lock);
@@ -42,15 +56,14 @@ void KeyStore::regenerate() {
   if (task_)
     xTaskNotifyGive(task_);
 }
-void KeyStore::load_or_generate() {
+void KeyStore::load_or_generate(bool force) {
   std::shared_ptr<adb::Crypto> loaded;
   std::string source = "generated";
   nvs_handle_t h = 0;
   esp_err_t rc = nvs_open(NS, NVS_READWRITE, &h);
   if (rc == ESP_OK) {
     size_t len = 0;
-    if (nvs_get_str(h, KEY, nullptr, &len) == ESP_OK && len > 0 &&
-        len < 8192) {
+    if (!force && nvs_get_str(h, KEY, nullptr, &len) == ESP_OK && len > 0 && len < 8192) {
       std::string pem(len, '\0');
       if (nvs_get_str(h, KEY, pem.data(), &len) == ESP_OK) {
         pem.resize(len > 0 ? len - 1 : 0);
@@ -59,7 +72,7 @@ void KeyStore::load_or_generate() {
           c->import_pem(pem);
           loaded = std::move(c);
           source = "NVS";
-        } catch (const std::exception &e) {
+        } catch (const std::exception& e) {
           ESP_LOGW(TAG, "stored key unusable (%s); regenerating", e.what());
         }
       }
@@ -80,7 +93,7 @@ void KeyStore::load_or_generate() {
         if (wr != ESP_OK)
           ESP_LOGW(TAG, "NVS save failed: %s", esp_err_to_name(wr));
       }
-    } catch (const std::exception &e) {
+    } catch (const std::exception& e) {
       ESP_LOGE(TAG, "RSA key generation failed: %s", e.what());
     }
   }
@@ -88,17 +101,21 @@ void KeyStore::load_or_generate() {
     nvs_close(h);
   if (!loaded)
     return;
-  std::string fp;
+  std::string fp, cert, pem;
   try {
     fp = loaded->public_key_fingerprint();
-  } catch (const std::exception &e) {
-    ESP_LOGE(TAG, "fingerprint failed: %s", e.what());
+    cert = loaded->cert_pem();
+    pem = loaded->export_pem();
+  } catch (const std::exception& e) {
+    ESP_LOGE(TAG, "identity preparation failed: %s", e.what());
     return;
   }
   {
     std::lock_guard<std::mutex> g(lock);
     key = std::move(loaded);
     fingerprint_ = fp;
+    cert_ = cert;
+    pem_ = pem;
     ready_ = true;
   }
   ESP_LOGI(TAG, "RSA-2048 key %s, fingerprint %s", source.c_str(), fp.c_str());
@@ -114,7 +131,7 @@ void KeyStore::run() {
         ready_ = false;
       }
       ESP_LOGI(TAG, "regenerating RSA-2048 key");
-      load_or_generate();
+      load_or_generate(true);
       continue;
     }
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));

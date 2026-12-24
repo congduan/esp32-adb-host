@@ -1,4 +1,5 @@
 #include "app_state.h"
+#include "tls_transport.h"
 #include "adb_usb.h"
 #include "adb_wifi.h"
 #include "esp_log.h"
@@ -473,10 +474,7 @@ void DeviceManager::do_connect(int id) {
     fail_device(id, "设备已丢失");
     return;
   }
-  if (dev.tls) {
-    fail_device(id, "TLS 连接待 M3b");
-    return;
-  }
+
   if (!keys) {
     fail_device(id, "密钥模块不可用");
     return;
@@ -508,12 +506,20 @@ void DeviceManager::do_connect(int id) {
       fail_device(id, "USB 设备不可用");
       return;
     }
+  } else if (dev.tls) {
+    try {
+      std::string cert, pem;
+      if (!keys->identity(cert, pem)) throw std::runtime_error("密钥未就绪");
+      c = std::make_shared<adb::Crypto>();
+      c->import_pem(pem);
+      tr = std::make_unique<TlsTransport>(dev.ip, dev.port, cert, pem);
+    } catch (const std::exception &e) { fail_device(id, e.what()); return; }
   } else {
     tr = std::make_unique<TcpTransport>(dev.ip, dev.port, 5000);
   }
   if (!tr->open()) {
     tr->close();
-    fail_device(id, dev.usb ? "USB 打开失败" : "TCP 连接失败/超时");
+    fail_device(id, dev.tls ? "TLS 握手失败: " + static_cast<TlsTransport *>(tr.get())->error() : dev.usb ? "USB 打开失败" : "TCP 连接失败/超时");
     return;
   }
   auto connection = std::make_unique<adb::AdbConnection>(*tr, *c);
@@ -524,7 +530,12 @@ void DeviceManager::do_connect(int id) {
   } catch (const std::exception &e) {
     connecting_id = 0;
     tr->close();
-    fail_device(id, std::string("握手失败: ") + e.what());
+    std::string reason = std::string("握手失败: ") + e.what();
+    if (dev.tls) {
+      auto detail = static_cast<TlsTransport *>(tr.get())->error();
+      if (!detail.empty()) reason += " (TLS: " + detail + ")";
+    }
+    fail_device(id, reason);
     return;
   }
   connecting_id = 0;

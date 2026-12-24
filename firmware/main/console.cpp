@@ -41,6 +41,8 @@ static const char *pair_state_name(PairingState s) {
     return "waiting_scan";
   case PairingState::FoundService:
     return "found_service";
+  case PairingState::Pairing: return "pairing";
+  case PairingState::Paired: return "paired";
   case PairingState::Error:
     return "error";
   }
@@ -177,6 +179,7 @@ static void task(void *arg) {
                unsigned(svc.port), svc.hostname.c_str());
     } else if (cmd == "pairstatus") {
       auto s = pairing.snapshot();
+      printf("paired=%d guid=%s\n", s.paired, s.device_guid.c_str());
       printf("state=%s mode=%s\n", pair_state_name(s.state),
              s.code_mode ? "code" : "qr");
       if (!s.session.empty())
