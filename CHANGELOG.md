@@ -59,6 +59,15 @@ and the project follows [Semantic Versioning](https://semver.org/).
   and scroll position. Settings keypad honors integer/decimal presets and
   rejects malformed numeric input.
 
+### Changed
+
+- UI visual polish (M4e): centralized round-screen design tokens (colors,
+  spacing, card radii, button heights, three font tiers), enforced circular
+  chord geometry for headers, lists, buttons and keypads, standardized
+  top-level headers and 210x52 back buttons, kept every touch target at least
+  48x48, wrapped the confirm dialog message in a scrollable box, and kept all
+  animations off (software/firmware build passed, hardware validation pending).
+
 ### Added
 
 - 64 KiB transfer payload (M4d): host `A_CNXN` advertises `arg1 = 65536`
