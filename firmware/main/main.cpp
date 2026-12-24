@@ -5,6 +5,7 @@
 #include "console.h"
 #include "esp_log.h"
 #include "key_store.h"
+#include "pairing_manager.h"
 #include "nvs_flash.h"
 #include "ui.h"
 static void usb_changed(void *ctx, bool attached) {
@@ -25,13 +26,15 @@ extern "C" void app_main() {
   keys.start();
   static DeviceManager manager;
   manager.start(&keys);
-  console_start(manager);
+  static PairingManager pairing;
+  pairing.start(&manager);
+  console_start(manager, pairing);
   wifi_start();
   usb_start(usb_changed, &manager);
   static board_display_t display;
   rc = board_init(&display);
   if (rc == ESP_OK)
-    ui_start(&display, &manager);
+    ui_start(&display, &manager, &pairing);
   else
     ESP_LOGE("app", "Display unavailable: %s; console continues",
              esp_err_to_name(rc));

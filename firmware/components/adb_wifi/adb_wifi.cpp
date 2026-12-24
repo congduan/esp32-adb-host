@@ -5,12 +5,14 @@
 #include "esp_wifi.h"
 #include "esp_wifi_ap_get_sta_list.h"
 #include "lwip/sockets.h"
+#include "mdns.h"
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 static const char *TAG = "wifi";
 static esp_netif_t *ap_netif = nullptr;
+static bool mdns_ready = false;
 static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data) {
   if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
     auto *e = static_cast<wifi_event_ap_staconnected_t *>(data);
@@ -43,6 +45,16 @@ void wifi_start() {
   ap_netif = esp_netif_create_default_wifi_ap();
   if (!ap_netif)
     return;
+  // mDNS runs on the default AP netif (CONFIG_MDNS_PREDEF_NETIF_AP=y). Start
+  // it before esp_wifi_start() so the AP_START event enables the IPv4 PCB;
+  // also explicitly enable below in case the interface is already up.
+  if (mdns_init() == ESP_OK) {
+    mdns_ready = true;
+    mdns_hostname_set("esp32-adb-host");
+    mdns_instance_name_set("esp32-adb-host");
+  } else {
+    ESP_LOGW(TAG, "mdns init failed");
+  }
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   if (esp_wifi_init(&cfg) != ESP_OK)
     return;
@@ -64,6 +76,11 @@ void wifi_start() {
   if (rc == ESP_OK)
     rc = esp_wifi_start();
   ESP_LOGI(TAG, "SoftAP %s: %s", CONFIG_ADB_AP_SSID, esp_err_to_name(rc));
+  if (rc == ESP_OK && mdns_ready && ap_netif) {
+    esp_err_t mrc = mdns_netif_action(ap_netif, MDNS_EVENT_ENABLE_IP4);
+    if (mrc != ESP_OK)
+      ESP_LOGW(TAG, "mdns AP enable: %s", esp_err_to_name(mrc));
+  }
 }
 std::vector<WifiClient> wifi_scan_clients() {
   std::vector<WifiClient> out;
@@ -144,4 +161,39 @@ int TcpTransport::io(void *b, size_t n, int ms, bool wr) {
     return -1;
   }
   return rc;
+}
+
+bool wifi_mdns_ready() { return mdns_ready; }
+
+std::vector<MdnsService> wifi_mdns_query(const std::string &service,
+                                         const std::string &proto,
+                                         uint32_t timeout_ms,
+                                         size_t max_results) {
+  std::vector<MdnsService> out;
+  if (!mdns_ready)
+    return out;
+  mdns_result_t *results = nullptr;
+  esp_err_t rc = mdns_query_ptr(service.c_str(), proto.c_str(), timeout_ms,
+                                max_results, &results);
+  if (rc != ESP_OK || !results)
+    return out;
+  for (mdns_result_t *r = results; r; r = r->next) {
+    MdnsService s;
+    s.instance = r->instance_name ? r->instance_name : "";
+    s.hostname = r->hostname ? r->hostname : "";
+    s.port = r->port;
+    for (mdns_ip_addr_t *a = r->addr; a; a = a->next) {
+      if (a->addr.type == ESP_IPADDR_TYPE_V4) {
+        char buf[16];
+        snprintf(buf, sizeof buf, IPSTR, IP2STR(&a->addr.u_addr.ip4));
+        s.ip = buf;
+        break;
+      }
+    }
+    if (s.ip.empty())
+      continue;
+    out.push_back(std::move(s));
+  }
+  mdns_query_results_free(results);
+  return out;
 }

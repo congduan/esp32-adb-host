@@ -24,7 +24,8 @@ enum class DeviceState {
 struct Device {
   int id = 0;
   std::string name;
-  std::string transport; // "Wi-Fi" or "USB"
+  std::string transport; // "Wi-Fi", "Wi-Fi TLS" or "USB"
+  std::string kind = "wifi"; // "wifi", "wifi_tls" or "usb"
   std::string endpoint;
   std::string ip;
   std::string model;
@@ -33,6 +34,7 @@ struct Device {
   DeviceState state = DeviceState::discovered;
   bool lost = false;
   bool usb = false;
+  bool tls = false;
   bool manual = false; // console-added Wi-Fi endpoint, not pruned by DHCP scan
 };
 
@@ -104,6 +106,9 @@ public:
   uint64_t generation();
   KeyView key_info() const;
   bool add_wifi(const std::string &ip, uint16_t port);
+  // Adds/updates a device discovered via mDNS _adb-tls-connect._tcp.
+  bool add_wifi_tls(const std::string &instance, const std::string &ip,
+                    uint16_t port);
   bool set_port(int id, uint16_t port);
   bool connect(int id);
   void disconnect();

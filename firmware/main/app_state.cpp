@@ -110,6 +110,49 @@ bool DeviceManager::add_wifi(const std::string &ip, uint16_t port) {
   ++generation_;
   return true;
 }
+bool DeviceManager::add_wifi_tls(const std::string &instance,
+                                 const std::string &ip, uint16_t port) {
+  if (instance.empty() || !port)
+    return false;
+  in_addr addr = {};
+  if (inet_pton(AF_INET, ip.c_str(), &addr) != 1)
+    return false;
+  std::lock_guard<std::mutex> g(lock);
+  auto it = std::find_if(devices.begin(), devices.end(), [&](const Device &d) {
+    return d.kind == "wifi_tls" && d.name == instance;
+  });
+  if (it != devices.end()) {
+    if (is_active(*it))
+      return true;
+    bool changed = false;
+    if (it->ip != ip || it->port != port) {
+      it->ip = ip;
+      it->port = port;
+      it->endpoint = endpoint_of(*it);
+      changed = true;
+    }
+    if (it->lost) {
+      it->lost = false;
+      changed = true;
+    }
+    if (changed)
+      ++generation_;
+    return true;
+  }
+  Device d;
+  d.id = next_id++;
+  d.name = instance;
+  d.transport = "Wi-Fi TLS";
+  d.kind = "wifi_tls";
+  d.tls = true;
+  d.ip = ip;
+  d.port = port;
+  d.endpoint = endpoint_of(d);
+  d.manual = true;
+  devices.push_back(std::move(d));
+  ++generation_;
+  return true;
+}
 bool DeviceManager::set_port(int id, uint16_t port) {
   if (!port)
     return false;
@@ -428,6 +471,10 @@ void DeviceManager::do_connect(int id) {
   }
   if (dev.lost) {
     fail_device(id, "设备已丢失");
+    return;
+  }
+  if (dev.tls) {
+    fail_device(id, "TLS 连接待 M3b");
     return;
   }
   if (!keys) {

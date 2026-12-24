@@ -1,4 +1,5 @@
 #include "console.h"
+#include "pairing_manager.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <cstdio>
@@ -28,8 +29,27 @@ static bool any_active(DeviceManager &m) {
       return true;
   return false;
 }
+struct ConsoleCtx {
+  DeviceManager *m;
+  PairingManager *p;
+};
+static const char *pair_state_name(PairingState s) {
+  switch (s) {
+  case PairingState::Idle:
+    return "idle";
+  case PairingState::WaitingScan:
+    return "waiting_scan";
+  case PairingState::FoundService:
+    return "found_service";
+  case PairingState::Error:
+    return "error";
+  }
+  return "?";
+}
 static void task(void *arg) {
-  auto &m = *static_cast<DeviceManager *>(arg);
+  auto &ctx = *static_cast<ConsoleCtx *>(arg);
+  auto &m = *ctx.m;
+  auto &pairing = *ctx.p;
   std::string line;
   for (;;) {
     int c = getchar();
@@ -52,7 +72,8 @@ static void task(void *arg) {
     in >> cmd;
     if (cmd == "help") {
       puts("help | devices | scan | wifi <ip> [port] | connect <n> | "
-           "shell <cmd> | disconnect | key info | key regen");
+           "shell <cmd> | disconnect | pair | paircode <6位> | mdns | "
+           "pairstatus | key info | key regen");
     } else if (cmd == "devices" || cmd == "list") {
       auto devices = m.snapshot();
       if (devices.empty())
@@ -124,6 +145,51 @@ static void task(void *arg) {
       for (int i = 0; i < 50 && any_active(m); ++i)
         vTaskDelay(pdMS_TO_TICKS(20));
       puts(any_active(m) ? "disconnect requested" : "disconnected");
+    } else if (cmd == "pair") {
+      pairing.start_qr();
+      auto s = pairing.snapshot();
+      printf("QR pairing started\npayload=%s\nS=%s\nP=%s\n",
+             s.payload.c_str(), s.session.c_str(), s.password.c_str());
+    } else if (cmd == "paircode") {
+      std::string code;
+      in >> code;
+      if (code.empty()) {
+        puts("usage: paircode <6位数字>");
+      } else {
+        pairing.start_code(code);
+        auto s = pairing.snapshot();
+        if (s.state == PairingState::Error)
+          printf("paircode rejected: %s\n", s.error.c_str());
+        else
+          printf("code pairing started, waiting for adb-* pairing service\n");
+      }
+    } else if (cmd == "mdns") {
+      auto ms = pairing.mdns_snapshot();
+      printf("pairing services (_adb-tls-pairing._tcp): %u\n",
+             unsigned(ms.pairing.size()));
+      for (auto &svc : ms.pairing)
+        printf("  %s -> %s:%u host=%s\n", svc.instance.c_str(), svc.ip.c_str(),
+               unsigned(svc.port), svc.hostname.c_str());
+      printf("connect services (_adb-tls-connect._tcp): %u\n",
+             unsigned(ms.connect.size()));
+      for (auto &svc : ms.connect)
+        printf("  %s -> %s:%u host=%s\n", svc.instance.c_str(), svc.ip.c_str(),
+               unsigned(svc.port), svc.hostname.c_str());
+    } else if (cmd == "pairstatus") {
+      auto s = pairing.snapshot();
+      printf("state=%s mode=%s\n", pair_state_name(s.state),
+             s.code_mode ? "code" : "qr");
+      if (!s.session.empty())
+        printf("S=%s\n", s.session.c_str());
+      if (!s.password.empty())
+        printf("P=%s\n", s.password.c_str());
+      if (!s.payload.empty())
+        printf("payload=%s\n", s.payload.c_str());
+      if (!s.peer_ip.empty())
+        printf("peer=%s:%u instance=%s\n", s.peer_ip.c_str(),
+               unsigned(s.peer_port), s.instance.c_str());
+      if (!s.error.empty())
+        printf("error=%s\n", s.error.c_str());
     } else if (cmd == "key") {
       std::string sub;
       in >> sub;
@@ -146,6 +212,7 @@ static void task(void *arg) {
     line.clear();
   }
 }
-void console_start(DeviceManager &m) {
-  xTaskCreate(task, "console", 8192, &m, 2, nullptr);
+void console_start(DeviceManager &m, PairingManager &p) {
+  static ConsoleCtx ctx{&m, &p};
+  xTaskCreate(task, "console", 8192, &ctx, 2, nullptr);
 }

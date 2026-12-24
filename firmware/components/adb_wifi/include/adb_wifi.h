@@ -7,7 +7,19 @@ struct WifiClient {
   uint8_t mac[6] = {};
   std::string ip;
 };
+struct MdnsService {
+  std::string instance;
+  std::string hostname;
+  std::string ip;
+  uint16_t port = 0;
+};
 void wifi_start();
+// Queries a PTR service (e.g. "_adb-tls-pairing", "_tcp") via mDNS.
+std::vector<MdnsService> wifi_mdns_query(const std::string &service,
+                                         const std::string &proto,
+                                         uint32_t timeout_ms = 500,
+                                         size_t max_results = 8);
+bool wifi_mdns_ready();
 // Returns clients currently associated to the SoftAP with a DHCP lease.
 std::vector<WifiClient> wifi_scan_clients();
 class TcpTransport : public adb::ITransport {

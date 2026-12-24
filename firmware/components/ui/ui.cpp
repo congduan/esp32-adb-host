@@ -1,5 +1,7 @@
 #include "ui.h"
 #include "app_state.h"
+#include "pairing_manager.h"
+#include "qrcodegen.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -11,11 +13,12 @@
 #include <string>
 #include <vector>
 static DeviceManager *manager = nullptr;
+static PairingManager *pairing = nullptr;
 static board_display_t *panel = nullptr;
 static SemaphoreHandle_t done = nullptr;
 static lv_font_t body_font, small_font, title_font, subtitle_font, shell_font;
 
-enum class Screen { List, Device, Shell };
+enum class Screen { List, Device, Shell, Pair };
 static Screen current_screen = Screen::List;
 static int current_id = -1;
 static uint64_t rendered_gen = ~0ULL;
@@ -30,10 +33,23 @@ static lv_obj_t *dev_shell_btn = nullptr;
 static lv_obj_t *dev_port_btn = nullptr;
 static lv_obj_t *dev_port_lbl = nullptr;
 
+enum class KeypadMode { Port, PairCode };
 static lv_obj_t *keypad = nullptr;
 static lv_obj_t *keypad_input_lbl = nullptr;
+static KeypadMode keypad_mode = KeypadMode::Port;
 static int keypad_device_id = -1;
 static std::string keypad_input;
+
+static lv_obj_t *pair_qr = nullptr;
+static lv_obj_t *pair_pwd = nullptr;
+static lv_obj_t *pair_status = nullptr;
+static std::string pair_shown_payload;
+static uint16_t *qr_buf = nullptr;
+static uint8_t qr_temp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+static uint8_t qr_code[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+static constexpr int kQrTargetPx = 300;
+static constexpr int kQrMaxPx = 300;
+static constexpr int kQrMaxVersion = 10;
 
 static lv_obj_t *shell_title = nullptr;
 static lv_obj_t *shell_dev_lbl = nullptr;
@@ -189,12 +205,15 @@ static void close_keypad() {
   }
   keypad_input_lbl = nullptr;
   keypad_device_id = -1;
+  keypad_mode = KeypadMode::Port;
 }
 
 // ---------- List screen ----------
 static void show_list();
 static void show_device(int id);
 static void show_shell(int id);
+static void show_pair();
+static void update_pair_screen();
 
 static void card_clicked(lv_event_t *e) {
   int id = int(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
@@ -204,6 +223,7 @@ static void refresh_clicked(lv_event_t *) {
   manager->scan();
   show_list();
 }
+static void pair_clicked(lv_event_t *) { show_pair(); }
 static void show_list() {
   close_keypad();
   current_screen = Screen::List;
@@ -214,11 +234,15 @@ static void show_list() {
   shell_title = shell_dev_lbl = shell_out_cont = shell_out_lbl = nullptr;
   shell_status = nullptr;
   preset_btns.clear();
+  pair_qr = pair_pwd = pair_status = nullptr;
+  pair_shown_payload.clear();
   auto *s = make_screen();
-  make_label(s, "ADB 设备", &title_font, 0xffffff, 240, 68);
+  make_label(s, "ADB 设备", &title_font, 0xffffff, 240, 46);
+  auto *pair_btn = make_button(s, "配对新设备", 210, 48, pair_clicked);
+  lv_obj_align(pair_btn, LV_ALIGN_TOP_MID, 0, 96);
   auto *list = lv_obj_create(s);
-  lv_obj_set_size(list, 280, 200);
-  lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 130);
+  lv_obj_set_size(list, 280, 164);
+  lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 152);
   lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(list, 0, 0);
   lv_obj_set_style_pad_all(list, 0, 0);
@@ -270,7 +294,7 @@ static void show_list() {
     }
   }
   auto *refresh = make_button(s, "刷新", 180, 48, refresh_clicked);
-  lv_obj_align(refresh, LV_ALIGN_TOP_MID, 0, 342);
+  lv_obj_align(refresh, LV_ALIGN_TOP_MID, 0, 326);
   replace(s);
   rendered_gen = manager->generation();
 }
@@ -281,11 +305,12 @@ static void keypad_bg_cb(lv_event_t *e) {
   if (lv_event_get_target(e) == keypad)
     close_keypad();
 }
-static void open_keypad(int id, uint16_t port) {
+static void open_keypad_impl(KeypadMode mode, const char *title,
+                             const std::string &initial) {
   close_keypad();
   auto *s = lv_screen_active();
-  keypad_device_id = id;
-  keypad_input = std::to_string(port);
+  keypad_mode = mode;
+  keypad_input = initial;
   keypad = lv_obj_create(s);
   lv_obj_set_size(keypad, 480, 480);
   lv_obj_align(keypad, LV_ALIGN_CENTER, 0, 0);
@@ -296,7 +321,7 @@ static void open_keypad(int id, uint16_t port) {
   lv_obj_set_style_pad_all(keypad, 0, 0);
   lv_obj_remove_flag(keypad, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_event_cb(keypad, keypad_bg_cb, LV_EVENT_CLICKED, nullptr);
-  make_label(keypad, "设置端口", &body_font, 0xffffff, 200, 66);
+  make_label(keypad, title, &body_font, 0xffffff, 200, 66);
   keypad_input_lbl =
       make_label(keypad, keypad_input.c_str(), &title_font, 0xffffff, 200, 88);
   auto *grid = lv_obj_create(keypad);
@@ -322,17 +347,39 @@ static void open_keypad(int id, uint16_t port) {
                              reinterpret_cast<void *>(intptr_t(-3)));
   lv_obj_align(cancel, LV_ALIGN_TOP_MID, 0, 364);
 }
+static void open_keypad(int id, uint16_t port) {
+  keypad_device_id = id;
+  open_keypad_impl(KeypadMode::Port, "设置端口", std::to_string(port));
+}
+static void open_pair_keypad() {
+  keypad_device_id = -1;
+  open_keypad_impl(KeypadMode::PairCode, "输入配对码", "");
+}
 static void keypad_cb(lv_event_t *e) {
   intptr_t v = reinterpret_cast<intptr_t>(lv_event_get_user_data(e));
   if (!keypad)
     return;
   if (v >= 0 && v <= 9) {
-    if (keypad_input.size() < 5)
+    size_t max_len = keypad_mode == KeypadMode::PairCode ? 6 : 5;
+    if (keypad_input.size() < max_len)
       keypad_input.push_back(char('0' + v));
   } else if (v == -1) {
     if (!keypad_input.empty())
       keypad_input.pop_back();
   } else if (v == -2) {
+    if (keypad_mode == KeypadMode::PairCode) {
+      if (keypad_input.size() == 6 && pairing) {
+        pairing->start_code(keypad_input);
+        close_keypad();
+        update_pair_screen();
+        return;
+      }
+      if (keypad_input_lbl) {
+        lv_obj_set_style_text_color(keypad_input_lbl, lv_color_hex(COL_ERR), 0);
+        lv_label_set_text(keypad_input_lbl, "请输入6位配对码");
+      }
+      return;
+    }
     int port = keypad_input.empty() ? 0 : std::atoi(keypad_input.c_str());
     if (port >= 1 && port <= 65535 &&
         manager->set_port(keypad_device_id, uint16_t(port))) {
@@ -449,6 +496,8 @@ static void show_device(int id) {
   shell_title = shell_dev_lbl = shell_out_cont = shell_out_lbl = nullptr;
   shell_status = nullptr;
   preset_btns.clear();
+  pair_qr = pair_pwd = pair_status = nullptr;
+  pair_shown_payload.clear();
   auto devices = manager->snapshot();
   const Device *d = find_device(devices, id);
   if (!d) {
@@ -568,6 +617,8 @@ static void show_shell(int id) {
   shell_title = shell_dev_lbl = shell_out_cont = shell_out_lbl = nullptr;
   shell_status = nullptr;
   preset_btns.clear();
+  pair_qr = pair_pwd = pair_status = nullptr;
+  pair_shown_payload.clear();
   auto devices = manager->snapshot();
   const Device *d = find_device(devices, id);
   if (!d) {
@@ -622,6 +673,153 @@ static void show_shell(int id) {
   update_shell_screen();
 }
 
+
+// ---------- Pair screen ----------
+static bool draw_qr_payload(const std::string &payload) {
+  if (!qr_buf) {
+    qr_buf = static_cast<uint16_t *>(
+        heap_caps_malloc(kQrMaxPx * kQrMaxPx * 2, MALLOC_CAP_SPIRAM));
+    if (!qr_buf)
+      return false;
+  }
+  if (!qrcodegen_encodeText(payload.c_str(), qr_temp, qr_code,
+                            qrcodegen_Ecc_MEDIUM, 1, kQrMaxVersion,
+                            qrcodegen_Mask_AUTO, true))
+    return false;
+  int modules = qrcodegen_getSize(qr_code);
+  int total = modules + 8; // 4-module quiet zone on every side
+  int scale = kQrTargetPx / total;
+  if (scale < 1)
+    scale = 1;
+  int px = total * scale;
+  if (px > kQrMaxPx) {
+    scale = kQrMaxPx / total;
+    if (scale < 1)
+      return false;
+    px = total * scale;
+  }
+  for (int i = 0; i < px * px; ++i)
+    qr_buf[i] = 0xFFFF; // white background
+  for (int y = 0; y < modules; ++y) {
+    for (int x = 0; x < modules; ++x) {
+      if (!qrcodegen_getModule(qr_code, x, y))
+        continue;
+      int x0 = (x + 4) * scale;
+      int y0 = (y + 4) * scale;
+      for (int dy = 0; dy < scale; ++dy)
+        for (int dx = 0; dx < scale; ++dx)
+          qr_buf[(y0 + dy) * px + (x0 + dx)] = 0x0000;
+    }
+  }
+  if (pair_qr) {
+    lv_canvas_set_buffer(pair_qr, qr_buf, px, px, LV_COLOR_FORMAT_RGB565);
+    lv_obj_set_size(pair_qr, px, px);
+    lv_obj_align(pair_qr, LV_ALIGN_TOP_MID, 0, 60);
+    lv_obj_invalidate(pair_qr);
+  }
+  return true;
+}
+static void pair_regenerate_clicked(lv_event_t *) {
+  if (pairing)
+    pairing->start_qr();
+  pair_shown_payload.clear();
+  update_pair_screen();
+}
+static void pair_code_clicked(lv_event_t *) { open_pair_keypad(); }
+static void pair_back_clicked(lv_event_t *) { show_list(); }
+static void update_pair_screen() {
+  if (current_screen != Screen::Pair || !pairing)
+    return;
+  auto snap = pairing->snapshot();
+  if (pair_qr) {
+    if (snap.code_mode) {
+      lv_obj_add_flag(pair_qr, LV_OBJ_FLAG_HIDDEN);
+    } else {
+      lv_obj_remove_flag(pair_qr, LV_OBJ_FLAG_HIDDEN);
+      if (!snap.payload.empty() && snap.payload != pair_shown_payload) {
+        if (draw_qr_payload(snap.payload))
+          pair_shown_payload = snap.payload;
+      }
+    }
+  }
+  if (pair_pwd) {
+    if (snap.code_mode) {
+      std::string p = "配对码: " + snap.password;
+      lv_obj_set_style_text_font(pair_pwd, &subtitle_font, 0);
+      lv_label_set_text(pair_pwd, p.c_str());
+      lv_obj_align(pair_pwd, LV_ALIGN_TOP_MID, 0, 220);
+    } else {
+      std::string p = "P: " + snap.password;
+      lv_obj_set_style_text_font(pair_pwd, &body_font, 0);
+      lv_label_set_text(pair_pwd, p.c_str());
+      lv_obj_align(pair_pwd, LV_ALIGN_TOP_MID, 0, 348);
+    }
+  }
+  if (pair_status) {
+    std::string text;
+    uint32_t color = COL_MUTED;
+    switch (snap.state) {
+    case PairingState::Idle:
+      text = "准备中...";
+      break;
+    case PairingState::WaitingScan:
+      text = snap.code_mode ? "配对码模式：等待手机开启配对服务"
+                            : "等待手机扫码...";
+      break;
+    case PairingState::FoundService:
+      text = "已发现配对服务 " + snap.peer_ip + ":" +
+             std::to_string(snap.peer_port);
+      color = COL_SUCCESS;
+      break;
+    case PairingState::Error:
+      text = snap.error.empty() ? "配对失败" : snap.error;
+      color = COL_ERR;
+      break;
+    }
+    lv_obj_set_style_text_color(pair_status, lv_color_hex(color), 0);
+    lv_label_set_text(pair_status, text.c_str());
+  }
+}
+static void show_pair() {
+  close_keypad();
+  current_screen = Screen::Pair;
+  current_id = -1;
+  dev_name = dev_sub = dev_status = dev_fp = nullptr;
+  dev_connect_btn = dev_connect_lbl = dev_shell_btn = nullptr;
+  dev_port_btn = dev_port_lbl = nullptr;
+  shell_title = shell_dev_lbl = shell_out_cont = shell_out_lbl = nullptr;
+  shell_status = nullptr;
+  preset_btns.clear();
+  pair_qr = pair_pwd = pair_status = nullptr;
+  pair_shown_payload.clear();
+  auto *s = make_screen();
+  make_label(s, "无线调试配对", &subtitle_font, 0xffffff, 260, 10);
+  pair_qr = lv_canvas_create(s);
+  lv_obj_set_size(pair_qr, kQrTargetPx, kQrTargetPx);
+  lv_obj_align(pair_qr, LV_ALIGN_TOP_MID, 0, 60);
+  pair_pwd = make_label(s, "P: ------", &body_font, COL_MUTED, 320, 348);
+  pair_status = make_label(s, "等待手机扫码...", &small_font, COL_MUTED, 340, 364);
+  auto *row = lv_obj_create(s);
+  lv_obj_set_size(row, 286, 48);
+  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 386);
+  lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(row, 0, 0);
+  lv_obj_set_style_pad_all(row, 0, 0);
+  lv_obj_set_style_pad_column(row, 4, 0);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  make_button(row, "重新生成", 90, 48, pair_regenerate_clicked);
+  make_button(row, "输入配对码", 90, 48, pair_code_clicked);
+  make_button(row, "返回", 90, 48, pair_back_clicked);
+  replace(s);
+  if (pairing) {
+    auto snap = pairing->snapshot();
+    if (snap.state == PairingState::Idle)
+      pairing->start_qr();
+  }
+  update_pair_screen();
+}
+
 // ---------- UI task ----------
 static void task(void *) {
   lv_init();
@@ -658,17 +856,20 @@ static void task(void *) {
           show_list();
       } else if (current_screen == Screen::Device) {
         update_device_screen();
-      } else {
+      } else if (current_screen == Screen::Shell) {
         update_shell_screen();
+      } else {
+        update_pair_screen();
       }
     }
     lv_timer_handler();
     vTaskDelay(pdMS_TO_TICKS(30));
   }
 }
-void ui_start(board_display_t *d, void *m) {
+void ui_start(board_display_t *d, void *m, void *p) {
   panel = d;
   manager = static_cast<DeviceManager *>(m);
+  pairing = static_cast<PairingManager *>(p);
   done = xSemaphoreCreateBinary();
   esp_lcd_panel_io_callbacks_t cb = {};
   cb.on_color_trans_done = color_done;
