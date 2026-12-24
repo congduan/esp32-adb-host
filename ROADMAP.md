@@ -2,7 +2,7 @@
 
 状态图例：✅ 完成 / 🟡 进行中 / ⬜ 未开始
 
-## M1 — 可构建骨架 + 协议层 + 触摸列表 UI（当前）
+## M1 — 可构建骨架 + 协议层 + 触摸列表 UI
 
 目标：一个能构建、能上板点亮、协议层可主机测试的**可运行骨架**。
 
@@ -20,19 +20,21 @@
 
 验收：`idf.py build` 通过；`ctest` 全绿；`firmware/build/*.bin` 产出；仓库干净。
 
-## M2 — 无线路径端到端（明文/TLS）
+## M2 — 无线路径端到端（明文/TLS）（当前）
 
-- ⬜ SoftAP + DHCP 租约 → 发现手机 IP
-- ⬜ Wi-Fi 已配对/已开 `tcpip 5555` 场景下：TCP 连接 → CNXN → AUTH → shell 实机执行
-- ⬜ 设备列表真实数据源（Wi-Fi 设备）、点击连接、详情页、shell 输出页
-- ⬜ 重连/超时/断线状态机
+- ✅ SoftAP + DHCP 租约 → 发现手机 IP
+- ✅ Wi-Fi 已配对/已开 `tcpip 5555` 场景下：TCP 连接 → CNXN → AUTH → shell 实机执行
+- ✅ 设备列表真实数据源（Wi-Fi 设备）、点击连接、详情页、shell 输出页
+- ✅ 重连/超时/断线状态机
+
+实现范围、API 取舍与待真机验证项见 [M2 实现说明](docs/m2-notes.md)。勾选表示软件实现/构建通过，不代表已上板验证；USB 路径已接入状态机但尚未真机验证。
 
 ## M3 — Android 11+ 无线调试配对 + USB-OTG 真机
 
 - ⬜ SPAKE2 配对（`pairing_connection` / `pairing_auth` 移植，AES-128-GCM、TLS exporter）→ 生成/信任客户端证书
 - ⬜ mDNS `_adb-tls-connect._tcp` 或端口扫描发现
 - ⬜ USB-OTG host 传输完整接入（bulk 收发 + AUTH）——需外部 5V VBUS 与真机验证
-- ⬜ 公钥持久化 NVS + 首次授权提示 UI
+- ⬜ 首次授权提示 UI（公钥 NVS 持久化已在 M2 完成）
 
 ## M4 — 操作面板与文件
 
