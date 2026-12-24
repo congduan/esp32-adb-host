@@ -31,8 +31,11 @@
 
 ## M3 — Android 11+ 无线调试配对 + USB-OTG 真机
 
+- ⬜ **二维码配对（首选 UX）**：圆屏显示 `WIFI:T:ADB;S:studio-<10位随机>;P:<口令>;;` 二维码（单文件 QR 编码库 + LVGL canvas），手机「无线调试 → 使用二维码配对设备」扫码；手机按 `S` 起 `_adb-tls-pairing._tcp` 配对服务（格式见 ARCHITECTURE §6）
+- ⬜ 6 位配对码兜底（屏幕数字键盘输入，复用 M2 数字键盘组件）
 - ⬜ SPAKE2 配对（`pairing_connection` / `pairing_auth` 移植，AES-128-GCM、TLS exporter）→ 生成/信任客户端证书
-- ⬜ mDNS `_adb-tls-connect._tcp` 或端口扫描发现
+- ⬜ mDNS 浏览器：`_adb-tls-pairing._tcp`（配对）与 `_adb-tls-connect._tcp`（连接），替代手动端口输入
+- ⬜ TLS 连接（客户端证书）→ CNXN/AUTH → shell
 - ⬜ USB-OTG host 传输完整接入（bulk 收发 + AUTH）——需外部 5V VBUS 与真机验证
 - ⬜ 首次授权提示 UI（公钥 NVS 持久化已在 M2 完成）
 

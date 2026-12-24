@@ -55,6 +55,20 @@ ESP32-S3 设备作为一个**便携 ADB Host**：
 - **sync**：`SEND`/`RECV` + `DATA`/`DONE`/`OKAY`/`FAIL` + `STAT`。
 - **无线调试（Android 11+）**：`adbd` 的无线调试端口为 **TLS**，需要先用 6 位配对码做 SPAKE2 配对（`pairing_connection` 流程）拿到客户端证书并获信任，之后 TCP+TLS 上跑普通 ADB 帧；旧的 `tcpip 5555` 明文端口仅当设备曾开启过。
 
+### 无线调试二维码配对（M3 首选 UX，AOSP `docs/dev/adb_wifi.md`）
+
+手机「无线调试 → 使用二维码配对设备」是**扫 host 显示的二维码**，ESP32 有屏正好当显示端。二维码内容（WIFI: 格式的 ADB 特化）：
+
+```
+WIFI:T:ADB;S:studio-<10位随机串>;P:<配对口令>;;
+```
+
+- `T:ADB`：手机相机 QR 处理器识别为 ADB 配对；
+- `S:`：请求的 `_adb-tls-pairing._tcp` 服务实例名（`studio-` + 10 位随机，便于识别是哪台 host）；
+- `P:`：SPAKE2 共享密钥（口令），host 随机生成；只用字母数字避免 `; \ , : "` 转义问题。
+
+流程：ESP32 生成 `S`/`P` 并显示二维码 → 手机扫码 → 手机起配对服务并 mDNS 广播 `_adb-tls-pairing._tcp`（实例名 = `S`）→ ESP32 mDNS 发现并连接配对端口 → SPAKE2 + TLS exporter 交换/信任客户端证书 → 之后再经 `_adb-tls-connect._tcp` 做 TLS ADB 会话。QR 编码用单文件 C 库（如 qrcodegen，MIT），LVGL canvas/image 绘制（480 圆屏约 380px 足够）。
+
 ## 4. 传输抽象
 
 ```cpp
