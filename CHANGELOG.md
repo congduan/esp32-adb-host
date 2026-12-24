@@ -8,6 +8,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- M4d review fixes: `maxdata` resets to 4 KiB on every transfer failure path;
+  the receive header check rejects packets over the advertised 64 KiB budget;
+  a failed PSRAM scratch allocation drops the sync chunk back to 4 KiB instead
+  of falling back to a 64 KiB internal-heap vector; `sync_push` rejects an
+  oversized `SyncSource::read()` result; tests now prove the caller-owned
+  scratch is actually written and cover `arg1 = 0`/clamp, reconnect, transfer
+  failure reset and >64 KiB receive rejection (software/firmware build passed,
+  hardware validation pending).
 - M4c second review fixes: the plain-shell output excerpt is now copied by
   whole UTF-8 code points (no cut characters or dangling lead bytes); the
   packages page marks an empty list as "exit status unknown" when the device
