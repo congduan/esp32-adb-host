@@ -560,6 +560,7 @@ int main() {
         {"device::features=SHELL_V2;", {"SHELL_V2"}},
         {"device::features=shell_v2;features=;", {}},
         {"device::features=a=b;", {}},
+        {"device::features=shell_v2;features=a=b;", {"shell_v2"}},
     };
     for (const auto &tc : cases) {
       auto info = parse_banner(tc.banner);
@@ -606,15 +607,27 @@ int main() {
                     std::string(kMaxBannerLen + 200, 'z') + ";";
     AdbConnection c(t, key);
     c.connect();
+    // "device::features=shell_v2," is the 26-byte prefix before the padding.
     check(c.device_shell_v2());
-    check(c.device_info().features.size() <= kMaxFeatures);
+    check(c.device_info().features.size() == 2);
+    check(c.device_info().features[0] == "shell_v2");
+    check(c.device_info().features[1].size() == kMaxBannerLen - 26);
+    // A shell_v2 advertisement past kMaxBannerLen is not seen at all.
+    FakeTransport t2(key, false);
+    t2.cnxn_banner = "device::" + std::string(kMaxBannerLen, 'a') +
+                     "features=shell_v2;";
+    AdbConnection c2(t2, key);
+    c2.connect();
+    check(!c2.device_shell_v2() && c2.device_info().features.empty());
   }
   // A_CNXN banner with a NUL terminator and dirty bytes after the NUL: only
   // bytes before the first NUL are parsed.
   {
     FakeTransport t(key, false);
-    t.cnxn_banner = std::string("device::features=shell_v2;", 26) +
-                    std::string("\0dirty\0features=cmd;", 20);
+    // Without the NUL cut, "features=shell_v2\0" would keep a trailing NUL in
+    // the token and the later "features=cmd" would override it.
+    t.cnxn_banner = std::string("device::features=shell_v2", 25) +
+                    std::string("\0;features=cmd;", 16);
     AdbConnection c(t, key);
     c.connect();
     check(c.device_shell_v2() &&
@@ -659,9 +672,11 @@ int main() {
   }
   // v2 response without an id==3 exit frame or with a residual half-frame must
   // be rejected as truncated; plain "shell:" never parses frames.
+  Bytes partial_exit_tail =
+      encoded_frames({ShellFrame{1, {'o', 'k'}}, ShellFrame{3, {0}}});
+  partial_exit_tail.insert(partial_exit_tail.end(), {1, 5, 0});
   for (const Bytes &reply :
-       {encoded_frames({ShellFrame{1, {'o', 'k'}}}),
-        encoded_frames({ShellFrame{1, {'o', 'k'}}, ShellFrame{1, {0x05}}})}) {
+       {encoded_frames({ShellFrame{1, {'o', 'k'}}}), partial_exit_tail}) {
     FakeTransport t(key, false);
     t.has_custom_reply = true;
     t.custom_shell_reply = reply;
