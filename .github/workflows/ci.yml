@@ -53,6 +53,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          source "$IDF_PATH/export.sh"
           cd firmware/build
           python -m esptool --chip esp32s3 merge_bin \
             -o esp32-adb-host-merged.bin \
