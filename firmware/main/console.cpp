@@ -171,6 +171,11 @@ static void task(void *arg) {
       } else {
         usage = true;
       }
+      if (!usage) {
+        std::string extra;
+        if (in >> extra)
+          usage = true;
+      }
       if (usage) {
         puts("usage: action info | packages | get <ns> <key> | "
              "put <ns> <key> <value> | del <ns> <key> | stop <pkg>");
@@ -180,6 +185,7 @@ static void task(void *arg) {
           puts("action rejected (invalid args, not connected or busy)");
         } else {
           ActionView v;
+          // DeviceInfo has an internal 15s overall deadline; 20s covers it.
           if (!m.wait_action(seq, v, 20000))
             puts("action timeout");
           if (v.kind == ActionKind::DeviceInfo) {

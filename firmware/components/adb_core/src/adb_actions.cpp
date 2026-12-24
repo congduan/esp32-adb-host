@@ -10,16 +10,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "adb_actions.h"
-#include <cctype>
 #include <sstream>
 #include <unordered_set>
 namespace adb {
 
+namespace {
+bool ascii_alpha(char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+bool ascii_digit(char c) { return c >= '0' && c <= '9'; }
+bool ascii_alnum(char c) { return ascii_alpha(c) || ascii_digit(c); }
+bool ascii_space(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+         c == '\v';
+}
+} // namespace
+
 std::string trim(const std::string &s) {
   size_t a = 0, b = s.size();
-  while (a < b && std::isspace(static_cast<unsigned char>(s[a])))
+  while (a < b && ascii_space(s[a]))
     ++a;
-  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1])))
+  while (b > a && ascii_space(s[b - 1]))
     --b;
   return s.substr(a, b - a);
 }
@@ -42,7 +53,7 @@ int parse_exit(const std::string &s) {
 bool is_valid_package_name(const std::string &name) {
   if (name.empty() || name.size() > kMaxPackageNameLen)
     return false;
-  if (!std::isalpha(static_cast<unsigned char>(name[0])))
+  if (!ascii_alpha(name[0]))
     return false;
   bool saw_dot = false;
   bool segment_has_char = true;
@@ -53,7 +64,7 @@ bool is_valid_package_name(const std::string &name) {
         return false;
       saw_dot = true;
       segment_has_char = false;
-    } else if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+    } else if (ascii_alnum(c) || c == '_') {
       segment_has_char = true;
     } else {
       return false;
@@ -70,7 +81,7 @@ bool is_valid_settings_key(const std::string &key) {
   if (key.empty() || key.size() > kMaxSettingsKeyLen)
     return false;
   for (char c : key) {
-    if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.'))
+    if (!(ascii_alnum(c) || c == '_' || c == '.'))
       return false;
   }
   return true;
@@ -80,8 +91,7 @@ bool is_valid_settings_value(const std::string &value) {
   if (value.empty() || value.size() > kMaxSettingsValueLen)
     return false;
   for (char c : value) {
-    if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' ||
-          c == ':' || c == '-'))
+    if (!(ascii_alnum(c) || c == '_' || c == '.' || c == ':' || c == '-'))
       return false;
   }
   return true;
@@ -90,9 +100,12 @@ bool is_valid_settings_value(const std::string &value) {
 bool is_valid_prop_key(const std::string &key) {
   if (key.empty() || key.size() > kMaxPropKeyLen)
     return false;
-  for (char c : key) {
-    if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' ||
-          c == '[' || c == ']' || c == '-'))
+  char first = key[0];
+  if (!(ascii_alnum(first) || first == '_'))
+    return false;
+  for (size_t i = 1; i < key.size(); ++i) {
+    char c = key[i];
+    if (!(ascii_alnum(c) || c == '_' || c == '.' || c == '-'))
       return false;
   }
   return true;
@@ -145,10 +158,12 @@ bool build_getprop(const std::string &key, std::string &out) {
 PackageList parse_packages(const std::string &text, size_t limit) {
   PackageList result;
   std::unordered_set<std::string> seen;
-  std::istringstream in(text);
-  std::string line;
-  while (std::getline(in, line)) {
-    line = trim(line);
+  size_t pos = 0;
+  while (pos < text.size()) {
+    size_t nl = text.find('\n', pos);
+    size_t end = nl == std::string::npos ? text.size() : nl;
+    std::string line = trim(text.substr(pos, end - pos));
+    pos = nl == std::string::npos ? text.size() : nl + 1;
     if (line.empty())
       continue;
     const std::string prefix = "package:";
@@ -178,8 +193,7 @@ parse_key_values(const std::string &text) {
       continue;
     size_t sep = std::string::npos;
     for (size_t i = 0; i < line.size(); ++i) {
-      if (line[i] == '=' ||
-          std::isspace(static_cast<unsigned char>(line[i]))) {
+      if (line[i] == '=' || ascii_space(line[i])) {
         sep = i;
         break;
       }
@@ -193,13 +207,12 @@ parse_key_values(const std::string &text) {
     if (line[j] == '=') {
       ++j;
     } else {
-      while (j < line.size() &&
-             std::isspace(static_cast<unsigned char>(line[j])))
+      while (j < line.size() && ascii_space(line[j]))
         ++j;
       if (j < line.size() && line[j] == '=')
         ++j;
     }
-    while (j < line.size() && std::isspace(static_cast<unsigned char>(line[j])))
+    while (j < line.size() && ascii_space(line[j]))
       ++j;
     result.emplace_back(key, trim(line.substr(j)));
   }

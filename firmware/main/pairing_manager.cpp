@@ -146,13 +146,15 @@ void PairingManager::task_loop() {
       }
     }
     if (mgr_) {
-      std::vector<std::string> present;
-      present.reserve(connect.size());
-      for (const auto& svc : connect) {
-        mgr_->add_wifi_tls(svc.instance, svc.ip, svc.port);
-        present.push_back(svc.instance);
+      if (wifi_mdns_ready()) {
+        std::vector<std::string> present;
+        present.reserve(connect.size());
+        for (const auto& svc : connect) {
+          mgr_->add_wifi_tls(svc.instance, svc.ip, svc.port);
+          present.push_back(svc.instance);
+        }
+        mgr_->prune_wifi_tls(present);
       }
-      mgr_->prune_wifi_tls(present);
       std::string guid;
       uint64_t id;
       {

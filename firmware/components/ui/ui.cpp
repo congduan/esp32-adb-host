@@ -55,6 +55,7 @@ static int keypad_device_id = -1;
 static std::string keypad_input;
 static std::string keypad_setting_ns;
 static std::string keypad_setting_key;
+static bool keypad_decimal = false;
 
 enum class ConfirmAction { None, ForceStop, SettingDelete };
 static lv_obj_t *confirm_overlay = nullptr;
@@ -88,16 +89,22 @@ static bool info_submitted = false;
 
 static lv_obj_t *pkg_count = nullptr;
 static lv_obj_t *pkg_list = nullptr;
-static lv_obj_t *pkg_prev = nullptr;
-static lv_obj_t *pkg_next = nullptr;
+static lv_obj_t *pkg_spacer = nullptr;
+static lv_obj_t *pkg_empty = nullptr;
+static constexpr int kPkgRowSlots = 8;
+static constexpr int kPkgRowH = 52;
+static constexpr int kPkgRowBtnH = 48;
+static lv_obj_t *pkg_rows[kPkgRowSlots] = {};
+static lv_obj_t *pkg_row_lbls[kPkgRowSlots] = {};
+static int pkg_row_idx[kPkgRowSlots] = {};
 static uint32_t pkg_seq = 0;
 static bool pkg_submitted = false;
 static bool pkg_done = false;
 static bool pkg_truncated = false;
 static std::string pkg_error;
 static std::vector<std::string> pkg_items;
-static int pkg_page = 0;
-static constexpr int kPkgPageSize = 5;
+static int pkg_loaded_id = -1;
+static int pkg_scroll_saved = 0;
 
 static lv_obj_t *pd_name = nullptr;
 static lv_obj_t *pd_status = nullptr;
@@ -240,6 +247,24 @@ static lv_obj_t *make_button(lv_obj_t *parent, const char *text, int w, int h,
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, data);
   return b;
 }
+static lv_obj_t *make_text_box(lv_obj_t *parent, int w, int h, int y,
+                               lv_obj_t **label_out, const lv_font_t *font,
+                               uint32_t color, int label_w,
+                               const char *text) {
+  auto *box = lv_obj_create(parent);
+  lv_obj_set_size(box, w, h);
+  lv_obj_align(box, LV_ALIGN_TOP_MID, 0, y);
+  lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(box, 0, 0);
+  lv_obj_set_style_pad_all(box, 0, 0);
+  lv_obj_set_scroll_dir(box, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
+  auto *l = make_flex_label(box, text ? text : "", font, color, label_w);
+  lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 0);
+  if (label_out)
+    *label_out = l;
+  return box;
+}
 static void replace(lv_obj_t *s) {
   auto *old = lv_screen_active();
   lv_screen_load(s);
@@ -299,6 +324,7 @@ static void close_keypad() {
   keypad_input_lbl = nullptr;
   keypad_device_id = -1;
   keypad_mode = KeypadMode::Port;
+  keypad_decimal = false;
   keypad_setting_ns.clear();
   keypad_setting_key.clear();
 }
@@ -330,7 +356,12 @@ static void reset_screen_refs() {
   act_dev_lbl = nullptr;
   act_buttons.clear();
   info_cont = nullptr;
-  pkg_count = pkg_list = pkg_prev = pkg_next = nullptr;
+  pkg_count = pkg_list = pkg_spacer = pkg_empty = nullptr;
+  for (int i = 0; i < kPkgRowSlots; ++i) {
+    pkg_rows[i] = nullptr;
+    pkg_row_lbls[i] = nullptr;
+    pkg_row_idx[i] = -1;
+  }
   pd_name = pd_status = pd_stop_btn = pd_stop_lbl = nullptr;
   set_title = set_ns = set_value = set_status = nullptr;
   set_edit_btn = set_del_btn = nullptr;
@@ -344,7 +375,7 @@ static void show_pair();
 static void update_pair_screen();
 static void show_actions(int id);
 static void show_device_info(int id);
-static void show_packages(int id);
+static void show_packages(int id, bool reuse = false);
 static void show_package(int id, const std::string &pkg);
 static void show_setting(int id, int index);
 static void update_actions_screen();
@@ -437,10 +468,11 @@ static void keypad_bg_cb(lv_event_t *e) {
     close_keypad();
 }
 static void open_keypad_impl(KeypadMode mode, const char *title,
-                             const std::string &initial) {
+                             const std::string &initial, bool decimal) {
   close_keypad();
   auto *s = lv_screen_active();
   keypad_mode = mode;
+  keypad_decimal = decimal;
   keypad_input = initial;
   bool value_mode = mode == KeypadMode::SettingValue;
   keypad = lv_obj_create(s);
@@ -472,6 +504,8 @@ static void open_keypad_impl(KeypadMode mode, const char *title,
   const char *value_keys[] = {"1", "2", "3", "4", "5", "6",
                               "7", "8", "9", "0", ".", "删除"};
   for (int i = 0; i < 12; ++i) {
+    if (value_mode && i == 10 && !keypad_decimal)
+      continue;
     intptr_t val;
     const char *label;
     if (value_mode) {
@@ -496,24 +530,48 @@ static void open_keypad_impl(KeypadMode mode, const char *title,
   lv_obj_align(cancel, LV_ALIGN_TOP_MID, 0, 364);
 }
 static void open_keypad(int id, uint16_t port) {
-  open_keypad_impl(KeypadMode::Port, "设置端口", std::to_string(port));
+  open_keypad_impl(KeypadMode::Port, "设置端口", std::to_string(port), false);
   keypad_device_id = id;
 }
 static void open_pair_keypad() {
-  open_keypad_impl(KeypadMode::PairCode, "输入配对码", "");
+  open_keypad_impl(KeypadMode::PairCode, "输入配对码", "", false);
   keypad_device_id = -1;
 }
 static void open_setting_keypad(const std::string &ns, const std::string &key,
-                                const std::string &current) {
+                                const std::string &current, bool decimal) {
   std::string initial;
   for (char c : current)
-    if ((c >= '0' && c <= '9') || c == '.')
+    if ((c >= '0' && c <= '9') || (decimal && c == '.'))
       initial.push_back(c);
   if (initial.size() > 64)
     initial.resize(64);
-  open_keypad_impl(KeypadMode::SettingValue, "输入新值", initial);
+  open_keypad_impl(KeypadMode::SettingValue, "输入新值", initial, decimal);
   keypad_setting_ns = ns;
   keypad_setting_key = key;
+}
+static bool valid_setting_input(const std::string &value, bool decimal) {
+  if (value.empty() || !adb::is_valid_settings_value(value))
+    return false;
+  if (!decimal) {
+    for (char c : value)
+      if (c < '0' || c > '9')
+        return false;
+    return true;
+  }
+  bool has_digit = false;
+  bool has_dot = false;
+  for (char c : value) {
+    if (c >= '0' && c <= '9') {
+      has_digit = true;
+    } else if (c == '.') {
+      if (has_dot)
+        return false;
+      has_dot = true;
+    } else {
+      return false;
+    }
+  }
+  return has_digit && value.back() != '.';
 }
 static void keypad_cb(lv_event_t *e) {
   intptr_t v = reinterpret_cast<intptr_t>(lv_event_get_user_data(e));
@@ -526,7 +584,7 @@ static void keypad_cb(lv_event_t *e) {
     if (keypad_input.size() < max_len)
       keypad_input.push_back(char('0' + v));
   } else if (v == -4) {
-    if (keypad_mode == KeypadMode::SettingValue &&
+    if (keypad_mode == KeypadMode::SettingValue && keypad_decimal &&
         keypad_input.size() < max_len &&
         keypad_input.find('.') == std::string::npos)
       keypad_input.push_back('.');
@@ -548,7 +606,7 @@ static void keypad_cb(lv_event_t *e) {
       return;
     }
     if (keypad_mode == KeypadMode::SettingValue) {
-      if (!adb::is_valid_settings_value(keypad_input)) {
+      if (!valid_setting_input(keypad_input, keypad_decimal)) {
         if (keypad_input_lbl) {
           lv_obj_set_style_text_color(keypad_input_lbl, lv_color_hex(COL_ERR),
                                       0);
@@ -834,10 +892,16 @@ static void show_device(int id) {
 // ---------- Quick actions screens ----------
 static std::string action_error_text(const ActionView &av) {
   std::string e = av.error;
-  if (e.empty() && av.exit_code != 0)
-    e = "exit " + std::to_string(av.exit_code);
-  if (!e.empty() && av.exit_code >= 0)
-    e += " (exit=" + std::to_string(av.exit_code) + ")";
+  if (e.empty()) {
+    if (av.exit_code != 0)
+      e = "exit " + std::to_string(av.exit_code);
+    return e;
+  }
+  if (av.exit_code >= 0) {
+    std::string exit_text = "exit " + std::to_string(av.exit_code);
+    if (e != exit_text)
+      e += " (exit=" + std::to_string(av.exit_code) + ")";
+  }
   return e;
 }
 static void act_info_clicked(lv_event_t *) { show_device_info(current_id); }
@@ -884,14 +948,21 @@ static void show_actions(int id) {
     lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
     return c;
   };
+  auto style_action_button = [](lv_obj_t *b) {
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x263246), 0);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(0x3a4a63), 0);
+  };
   auto *c1 = add_card(84);
   make_flex_label(c1, "设备信息", &small_font, COL_MUTED, 286);
   auto *info_btn =
       make_button(c1, "查看设备信息", 286, 52, act_info_clicked);
+  style_action_button(info_btn);
   act_buttons.push_back(info_btn);
   auto *c2 = add_card(84);
   make_flex_label(c2, "应用", &small_font, COL_MUTED, 286);
   auto *pkg_btn = make_button(c2, "应用包列表", 286, 52, act_packages_clicked);
+  style_action_button(pkg_btn);
   act_buttons.push_back(pkg_btn);
   auto *c3 = add_card(310);
   make_flex_label(c3, "设置项", &small_font, COL_MUTED, 286);
@@ -901,6 +972,7 @@ static void show_actions(int id) {
     auto *b = make_button(c3, text.c_str(), 286, 52, act_preset_clicked,
                           reinterpret_cast<void *>(intptr_t(i)), &small_font,
                           nullptr, true);
+    style_action_button(b);
     act_buttons.push_back(b);
   }
   auto *back = make_button(s, "返回", 160, 48, act_back_clicked);
@@ -919,7 +991,7 @@ static void update_actions_screen() {
   }
   if (act_dev_lbl)
     lv_label_set_text(act_dev_lbl, d->name.c_str());
-  bool dis = manager->action_view().busy || d->state != DeviceState::connected;
+  bool dis = manager->action_status().busy || d->state != DeviceState::connected;
   for (auto *b : act_buttons) {
     if (dis)
       lv_obj_add_state(b, LV_STATE_DISABLED);
@@ -980,9 +1052,19 @@ static void update_device_info_screen() {
   }
   if (!info_submitted)
     return;
-  auto av = manager->action_view();
-  if (av.seq != info_seq || !av.done)
+  auto st = manager->action_status();
+  if (st.seq != info_seq) {
+    info_submitted = false;
+    if (info_cont) {
+      lv_obj_clean(info_cont);
+      make_flex_label(info_cont, "结果已被新操作覆盖", &body_font, COL_ERR,
+                      290);
+    }
     return;
+  }
+  if (!st.done)
+    return;
+  auto av = manager->action_view();
   info_submitted = false;
   if (!info_cont)
     return;
@@ -1008,39 +1090,63 @@ static void update_device_info_screen() {
 }
 
 static void render_packages();
-static void pkg_prev_clicked(lv_event_t *) {
-  if (pkg_page > 0) {
-    --pkg_page;
-    render_packages();
+static void pkg_recycle_rows() {
+  if (!pkg_list)
+    return;
+  int total = int(pkg_items.size());
+  int scroll_y = lv_obj_get_scroll_y(pkg_list);
+  if (scroll_y < 0)
+    scroll_y = 0;
+  int first = total > 0 ? scroll_y / kPkgRowH : 0;
+  if (first > 0 && first > total - 1)
+    first = total - 1;
+  for (int s = 0; s < kPkgRowSlots; ++s) {
+    auto *btn = pkg_rows[s];
+    if (!btn)
+      continue;
+    int idx = first + s;
+    if (total > 0 && idx < total) {
+      pkg_row_idx[s] = idx;
+      lv_obj_set_pos(btn, 0, idx * kPkgRowH);
+      lv_obj_remove_flag(btn, LV_OBJ_FLAG_HIDDEN);
+      if (pkg_row_lbls[s])
+        lv_label_set_text(pkg_row_lbls[s], pkg_items[size_t(idx)].c_str());
+    } else {
+      pkg_row_idx[s] = -1;
+      lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+    }
   }
 }
-static void pkg_next_clicked(lv_event_t *) {
-  int pages = pkg_items.empty()
-                  ? 1
-                  : int((pkg_items.size() + kPkgPageSize - 1) / kPkgPageSize);
-  if (pkg_page + 1 < pages) {
-    ++pkg_page;
-    render_packages();
-  }
-}
+static void pkg_scroll_cb(lv_event_t *) { pkg_recycle_rows(); }
 static void pkg_item_clicked(lv_event_t *e) {
-  int idx = int(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-  if (idx >= 0 && size_t(idx) < pkg_items.size())
-    show_package(current_id, pkg_items[size_t(idx)]);
+  lv_obj_t *btn = lv_event_get_target_obj(e);
+  int slot = int(reinterpret_cast<intptr_t>(lv_obj_get_user_data(btn)));
+  if (slot < 0 || slot >= kPkgRowSlots)
+    return;
+  int idx = pkg_row_idx[slot];
+  if (idx < 0 || size_t(idx) >= pkg_items.size())
+    return;
+  if (pkg_list)
+    pkg_scroll_saved = lv_obj_get_scroll_y(pkg_list);
+  show_package(current_id, pkg_items[size_t(idx)]);
 }
 static void pkg_back_clicked(lv_event_t *) { show_actions(current_id); }
-static void show_packages(int id) {
+static void show_packages(int id, bool reuse) {
   close_overlays();
   current_screen = Screen::Packages;
   current_id = id;
   reset_screen_refs();
-  pkg_seq = 0;
-  pkg_submitted = false;
-  pkg_done = false;
-  pkg_truncated = false;
-  pkg_error.clear();
-  pkg_items.clear();
-  pkg_page = 0;
+  bool have_cache = reuse && pkg_done && pkg_loaded_id == id;
+  if (!have_cache) {
+    pkg_seq = 0;
+    pkg_submitted = false;
+    pkg_done = false;
+    pkg_truncated = false;
+    pkg_error.clear();
+    pkg_items.clear();
+    pkg_loaded_id = -1;
+    pkg_scroll_saved = 0;
+  }
   auto devices = manager->snapshot();
   if (!find_device(devices, id)) {
     show_list();
@@ -1055,58 +1161,80 @@ static void show_packages(int id) {
   lv_obj_set_style_bg_opa(pkg_list, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(pkg_list, 0, 0);
   lv_obj_set_style_pad_all(pkg_list, 0, 0);
-  lv_obj_set_style_pad_row(pkg_list, 4, 0);
-  lv_obj_set_flex_flow(pkg_list, LV_FLEX_FLOW_COLUMN);
-  lv_obj_remove_flag(pkg_list, LV_OBJ_FLAG_SCROLLABLE);
-  pkg_prev = make_button(s, "上一页", 100, 48, pkg_prev_clicked, nullptr,
-                         &small_font);
-  lv_obj_align(pkg_prev, LV_ALIGN_TOP_MID, -54, 354);
-  pkg_next = make_button(s, "下一页", 100, 48, pkg_next_clicked, nullptr,
-                         &small_font);
-  lv_obj_align(pkg_next, LV_ALIGN_TOP_MID, 54, 354);
-  lv_obj_add_state(pkg_prev, LV_STATE_DISABLED);
-  lv_obj_add_state(pkg_next, LV_STATE_DISABLED);
+  lv_obj_set_scroll_dir(pkg_list, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(pkg_list, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_add_flag(pkg_list, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(pkg_list, pkg_scroll_cb, LV_EVENT_SCROLL, nullptr);
+  pkg_spacer = lv_obj_create(pkg_list);
+  lv_obj_set_size(pkg_spacer, 1, 0);
+  lv_obj_set_style_bg_opa(pkg_spacer, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(pkg_spacer, 0, 0);
+  lv_obj_set_style_pad_all(pkg_spacer, 0, 0);
+  lv_obj_remove_flag(pkg_spacer, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(pkg_spacer, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_pos(pkg_spacer, 0, 0);
+  for (int i = 0; i < kPkgRowSlots; ++i) {
+    auto *btn = make_button(pkg_list, "", 300, kPkgRowBtnH, pkg_item_clicked,
+                            nullptr, &small_font, nullptr, true);
+    lv_obj_set_user_data(btn, reinterpret_cast<void *>(intptr_t(i)));
+    lv_obj_set_pos(btn, 0, i * kPkgRowH);
+    lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+    pkg_rows[i] = btn;
+    pkg_row_lbls[i] = lv_obj_get_child(btn, 0);
+    pkg_row_idx[i] = -1;
+  }
+  pkg_empty = make_flex_label(pkg_list, "", &body_font, COL_MUTED, 290);
+  lv_obj_align(pkg_empty, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_add_flag(pkg_empty, LV_OBJ_FLAG_HIDDEN);
   auto *back = make_button(s, "返回", 150, 48, pkg_back_clicked);
   lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 406);
-  ActionRequest req;
-  req.kind = ActionKind::Packages;
-  uint32_t seq = 0;
-  if (manager->submit_action(req, &seq)) {
-    pkg_seq = seq;
-    pkg_submitted = true;
-  } else if (pkg_count) {
-    lv_obj_set_style_text_color(pkg_count, lv_color_hex(COL_ERR), 0);
-    lv_label_set_text(pkg_count, "无法读取：未连接或忙碌");
+  if (have_cache) {
+    replace(s);
+    render_packages();
+    lv_obj_update_layout(pkg_list);
+    lv_obj_scroll_to_y(pkg_list, pkg_scroll_saved, LV_ANIM_OFF);
+    pkg_recycle_rows();
+  } else {
+    ActionRequest req;
+    req.kind = ActionKind::Packages;
+    uint32_t seq = 0;
+    if (manager->submit_action(req, &seq)) {
+      pkg_seq = seq;
+      pkg_submitted = true;
+      replace(s);
+      update_packages_screen();
+    } else {
+      pkg_error = "无法读取：未连接或忙碌";
+      replace(s);
+      render_packages();
+    }
   }
-  replace(s);
-  update_packages_screen();
 }
 static void render_packages() {
-  if (!pkg_list)
-    return;
-  lv_obj_clean(pkg_list);
   int total = int(pkg_items.size());
-  int pages = total ? (total + kPkgPageSize - 1) / kPkgPageSize : 1;
-  if (pkg_page < 0)
-    pkg_page = 0;
-  if (pkg_page >= pages)
-    pkg_page = pages - 1;
-  if (total == 0) {
-    if (!pkg_error.empty()) {
-      auto *l = make_flex_label(pkg_list, pkg_error.c_str(), &body_font, COL_ERR,
-                                290);
-      lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_LEFT, 0);
+  if (pkg_spacer) {
+    lv_obj_set_height(pkg_spacer, total > 0 ? total * kPkgRowH : 0);
+    lv_obj_set_pos(pkg_spacer, 0, 0);
+  }
+  if (pkg_empty) {
+    if (total == 0) {
+      if (!pkg_error.empty()) {
+        lv_obj_set_style_text_color(pkg_empty, lv_color_hex(COL_ERR), 0);
+        lv_label_set_text(pkg_empty, pkg_error.c_str());
+        lv_obj_set_style_text_align(pkg_empty, LV_TEXT_ALIGN_LEFT, 0);
+      } else {
+        lv_obj_set_style_text_color(pkg_empty, lv_color_hex(COL_MUTED), 0);
+        lv_label_set_text(pkg_empty, "(无应用)");
+        lv_obj_set_style_text_align(pkg_empty, LV_TEXT_ALIGN_CENTER, 0);
+      }
+      lv_obj_remove_flag(pkg_empty, LV_OBJ_FLAG_HIDDEN);
     } else {
-      make_flex_label(pkg_list, "(无应用)", &body_font, COL_MUTED, 290);
+      lv_obj_add_flag(pkg_empty, LV_OBJ_FLAG_HIDDEN);
     }
-  } else {
-    int start = pkg_page * kPkgPageSize;
-    int end = std::min(total, start + kPkgPageSize);
-    for (int i = start; i < end; ++i) {
-      make_button(pkg_list, pkg_items[size_t(i)].c_str(), 300, 48,
-                  pkg_item_clicked, reinterpret_cast<void *>(intptr_t(i)),
-                  &small_font, nullptr, true);
-    }
+  }
+  if (pkg_list) {
+    lv_obj_update_layout(pkg_list);
+    pkg_recycle_rows();
   }
   if (pkg_count) {
     uint32_t col = COL_MUTED;
@@ -1118,23 +1246,9 @@ static void render_packages() {
       text = "共 " + std::to_string(total) + " 个";
       if (pkg_truncated)
         text += "（已截断）";
-      text += " · 第 " + std::to_string(pkg_page + 1) + "/" +
-              std::to_string(pages) + " 页";
     }
     lv_label_set_text(pkg_count, text.c_str());
     lv_obj_set_style_text_color(pkg_count, lv_color_hex(col), 0);
-  }
-  if (pkg_prev) {
-    if (pkg_page <= 0)
-      lv_obj_add_state(pkg_prev, LV_STATE_DISABLED);
-    else
-      lv_obj_remove_state(pkg_prev, LV_STATE_DISABLED);
-  }
-  if (pkg_next) {
-    if (pkg_page + 1 >= pages)
-      lv_obj_add_state(pkg_next, LV_STATE_DISABLED);
-    else
-      lv_obj_remove_state(pkg_next, LV_STATE_DISABLED);
   }
 }
 static void update_packages_screen() {
@@ -1147,24 +1261,38 @@ static void update_packages_screen() {
   }
   if (!pkg_submitted)
     return;
-  auto av = manager->action_view();
-  if (av.seq != pkg_seq || !av.done)
+  auto st = manager->action_status();
+  if (st.seq != pkg_seq) {
+    pkg_submitted = false;
+    pkg_done = false;
+    pkg_error = "结果已被新操作覆盖";
+    render_packages();
     return;
+  }
+  if (!st.done)
+    return;
+  auto av = manager->action_view();
   pkg_submitted = false;
   pkg_done = true;
-  pkg_items = av.items;
+  pkg_loaded_id = current_id;
+  pkg_items = std::move(av.items);
   std::sort(pkg_items.begin(), pkg_items.end());
   pkg_truncated = av.truncated;
   pkg_error = av.failed ? action_error_text(av) : "";
   if (av.failed && pkg_error.empty())
     pkg_error = "读取失败";
-  pkg_page = 0;
+  pkg_scroll_saved = 0;
   render_packages();
+  if (pkg_list) {
+    lv_obj_update_layout(pkg_list);
+    lv_obj_scroll_to_y(pkg_list, 0, LV_ANIM_OFF);
+    pkg_recycle_rows();
+  }
 }
 
-static void pd_back_clicked(lv_event_t *) { show_packages(current_id); }
+static void pd_back_clicked(lv_event_t *) { show_packages(current_id, true); }
 static void pd_stop_clicked(lv_event_t *) {
-  if (!manager || manager->action_view().busy)
+  if (!manager || manager->action_status().busy)
     return;
   auto devices = manager->snapshot();
   const Device *d = find_device(devices, current_id);
@@ -1189,14 +1317,16 @@ static void show_package(int id, const std::string &pkg) {
   }
   auto *s = make_screen();
   make_label(s, "包操作", &subtitle_font, 0xffffff, 260, 32);
-  pd_name = make_label(s, pkg.c_str(), &body_font, 0xffffff, 320, 70);
+  make_text_box(s, 320, 76, 70, &pd_name, &body_font, 0xffffff, 310,
+                pkg.c_str());
   pd_stop_btn = make_button(s, "强制停止", 240, 56, pd_stop_clicked, nullptr,
                             &body_font, &pd_stop_lbl);
   lv_obj_align(pd_stop_btn, LV_ALIGN_TOP_MID, 0, 160);
   lv_obj_set_style_bg_color(pd_stop_btn, lv_color_hex(0x6e2020), 0);
   lv_obj_set_style_bg_color(pd_stop_btn, lv_color_hex(COL_ERR),
                             LV_STATE_PRESSED);
-  pd_status = make_label(s, "尚未执行", &body_font, COL_MUTED, 320, 244);
+  make_text_box(s, 320, 130, 244, &pd_status, &body_font, COL_MUTED, 310,
+                "尚未执行");
   auto *back = make_button(s, "返回", 160, 48, pd_back_clicked);
   lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 396);
   replace(s);
@@ -1211,9 +1341,16 @@ static void update_package_screen() {
     show_list();
     return;
   }
+  auto st = manager->action_status();
   if (pd_submitted) {
-    auto av = manager->action_view();
-    if (av.seq == pd_seq && av.done) {
+    if (st.seq != pd_seq) {
+      pd_submitted = false;
+      if (pd_status) {
+        lv_obj_set_style_text_color(pd_status, lv_color_hex(COL_ERR), 0);
+        lv_label_set_text(pd_status, "结果已被新操作覆盖");
+      }
+    } else if (st.done) {
+      auto av = manager->action_view();
       pd_submitted = false;
       if (pd_status) {
         std::string text;
@@ -1230,7 +1367,7 @@ static void update_package_screen() {
       }
     }
   }
-  bool busy = manager->action_view().busy || pd_submitted;
+  bool busy = st.busy || pd_submitted;
   bool dis = busy || d->state != DeviceState::connected;
   if (pd_stop_btn) {
     if (dis)
@@ -1246,18 +1383,18 @@ static void set_back_clicked(lv_event_t *) { show_actions(current_id); }
 static void set_edit_clicked(lv_event_t *) {
   if (setting_index < 0 || setting_index >= kSettingPresetCount)
     return;
-  if (manager->action_view().busy)
+  if (manager->action_status().busy)
     return;
   const auto &p = kSettingPresets[setting_index];
   std::string cur = set_current_value;
   if (cur == "(已删除)" || cur == "(空)")
     cur.clear();
-  open_setting_keypad(p.ns, p.key, cur);
+  open_setting_keypad(p.ns, p.key, cur, p.decimal);
 }
 static void set_delete_clicked(lv_event_t *) {
   if (setting_index < 0 || setting_index >= kSettingPresetCount)
     return;
-  if (manager->action_view().busy)
+  if (manager->action_status().busy)
     return;
   const auto &p = kSettingPresets[setting_index];
   std::string msg =
@@ -1288,9 +1425,9 @@ static void show_setting(int id, int index) {
   set_title = make_label(s, p.key, &body_font, 0xffffff, 320, 58);
   std::string ns = std::string("namespace · ") + p.ns;
   set_ns = make_label(s, ns.c_str(), &small_font, COL_MUTED, 320, 86);
-  set_value = make_label(s, "当前值: 读取中...", &subtitle_font, 0xffffff,
-                         320, 112);
-  set_status = make_label(s, "", &body_font, COL_MUTED, 320, 190);
+  make_text_box(s, 320, 70, 112, &set_value, &subtitle_font, 0xffffff, 310,
+                "当前值: 读取中...");
+  make_text_box(s, 320, 70, 188, &set_status, &body_font, COL_MUTED, 310, "");
   set_edit_btn = make_button(s, "修改", 130, 52, set_edit_clicked);
   lv_obj_align(set_edit_btn, LV_ALIGN_TOP_MID, -72, 270);
   set_del_btn = make_button(s, "删除", 130, 52, set_delete_clicked);
@@ -1327,8 +1464,16 @@ static void update_setting_screen() {
     return;
   }
   if (set_submitted) {
-    auto av = manager->action_view();
-    if (av.seq == set_seq && av.done) {
+    auto st = manager->action_status();
+    if (st.seq != set_seq) {
+      set_submitted = false;
+      set_pending = SettingPending::None;
+      if (set_status) {
+        lv_obj_set_style_text_color(set_status, lv_color_hex(COL_ERR), 0);
+        lv_label_set_text(set_status, "结果已被新操作覆盖");
+      }
+    } else if (st.done) {
+      auto av = manager->action_view();
       set_submitted = false;
       SettingPending pending = set_pending;
       set_pending = SettingPending::None;
@@ -1395,7 +1540,7 @@ static void update_setting_screen() {
       }
     }
   }
-  bool dis = manager->action_view().busy || set_submitted ||
+  bool dis = manager->action_status().busy || set_submitted ||
              d->state != DeviceState::connected;
   if (set_edit_btn) {
     if (dis)
@@ -1672,19 +1817,22 @@ static void show_pair() {
   lv_obj_set_size(pair_qr, kQrTargetPx, kQrTargetPx);
   lv_obj_align(pair_qr, LV_ALIGN_TOP_MID, 0, 46);
   pair_pwd = make_label(s, "P: ------", &body_font, COL_MUTED, 320, 290);
-  pair_status = make_label(s, "等待手机扫码...", &small_font, COL_MUTED, 330, 312);
+  make_text_box(s, 330, 62, 312, &pair_status, &small_font, COL_MUTED, 320,
+                "等待手机扫码...");
   auto *row = lv_obj_create(s);
-  lv_obj_set_size(row, 280, 48);
-  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 386);
+  lv_obj_set_size(row, 260, 48);
+  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 384);
   lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(row, 0, 0);
   lv_obj_set_style_pad_all(row, 0, 0);
   lv_obj_set_style_pad_column(row, 4, 0);
   lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
   lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-  make_button(row, "重新生成", 88, 48, pair_regenerate_clicked);
-  make_button(row, "输入配对码", 88, 48, pair_code_clicked);
-  make_button(row, "返回", 88, 48, pair_back_clicked);
+  make_button(row, "重新生成", 84, 48, pair_regenerate_clicked, nullptr,
+              &small_font);
+  make_button(row, "输入配对码", 84, 48, pair_code_clicked, nullptr,
+              &small_font);
+  make_button(row, "返回", 84, 48, pair_back_clicked, nullptr, &small_font);
   replace(s);
   if (pairing) {
     auto snap = pairing->snapshot();

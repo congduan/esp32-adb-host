@@ -11,11 +11,23 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - Wireless ADB connection now negotiates STLS over plaintext TCP before TLS 1.3.
 - Stable mDNS service identity, separate plaintext/TLS device entries, and one-shot auto-connect.
 - PSRAM TLS allocation, reduced PEM stack usage, and key regeneration/session cancellation races.
-- Long pairing/device error text now wraps inside bounded scrollable areas.
+- Long pairing/device/package/setting text now wraps inside bounded scrollable
+  areas; the pairing bottom button row is narrowed for the round screen edge.
 - Starting a new pairing session cancels an in-flight TCP/TLS operation promptly
   instead of waiting for its timeout.
 - Stale `_adb-tls-connect._tcp` device entries are marked lost and pruned after
-  consecutive mDNS misses.
+  consecutive mDNS misses; active TLS devices now require 3 consecutive misses
+  (never a single lost mDNS reply), mDNS polls are skipped before mDNS is ready,
+  and rediscovery resets lost state and reason.
+- Action polling uses a lightweight status snapshot instead of copying the full
+  action view every 30 ms; disconnecting drains queued shell/action work, closes
+  in-flight states cleanly, and frees cached action results.
+- Property key validation no longer accepts `[` `]` or a leading `-`, and all
+  action validation uses explicit ASCII checks.
+- Package list is now a bounded drag-scroll virtual list (8 recycled row
+  buttons) instead of 5-row paging; returning from a package reuses cached items
+  and scroll position. Settings keypad honors integer/decimal presets and
+  rejects malformed numeric input.
 
 ### Added
 

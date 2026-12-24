@@ -73,6 +73,15 @@ struct ActionView {
   bool truncated = false;
 };
 
+struct ActionStatus {
+  bool busy = false;
+  bool done = false;
+  bool failed = false;
+  uint32_t seq = 0;
+  int exit_code = -1;
+  ActionKind kind = ActionKind::DeviceInfo;
+};
+
 struct ShellView {
   bool busy = false;
   bool done = false;
@@ -98,6 +107,7 @@ class DeviceManager {
   struct WorkItem {
     enum Type { Connect, Disconnect, Shell, Action } type;
     int id = 0;
+    uint32_t seq = 0;
     std::string cmd;
     ActionRequest action;
   };
@@ -127,8 +137,8 @@ class DeviceManager {
   void worker_loop();
   void do_connect(int id);
   void do_disconnect();
-  void do_shell(const std::string &cmd);
-  void do_action(const ActionRequest &req);
+  void do_shell(const std::string &cmd, uint32_t seq);
+  void do_action(const ActionRequest &req, uint32_t seq);
   void fail_device(int id, const std::string &reason);
   void handle_adb_event(adb::HandshakeEvent ev);
   static void adb_event_cb(void *ctx, adb::HandshakeEvent ev) {
@@ -159,6 +169,7 @@ public:
   bool submit_action(const ActionRequest &req, uint32_t *seq_out = nullptr);
   bool wait_action(uint32_t seq, ActionView &out, int timeout_ms);
   ActionView action_view() const;
+  ActionStatus action_status() const;
   void regen_key();
   void usb_attached();
   void usb_detached();

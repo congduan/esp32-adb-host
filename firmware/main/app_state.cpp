@@ -33,6 +33,8 @@ static bool is_active(const Device &d) {
          d.state == DeviceState::authenticating ||
          d.state == DeviceState::connected;
 }
+// Consecutive mDNS misses required before a wifi_tls device is treated as gone.
+static constexpr int kTlsMissLimit = 3;
 static std::string endpoint_of(const Device &d) {
   return d.ip + ":" + std::to_string(d.port);
 }
@@ -124,21 +126,26 @@ bool DeviceManager::add_wifi_tls(const std::string &instance,
     return d.kind == "wifi_tls" && d.service_instance == instance;
   });
   if (it != devices.end()) {
-    if (is_active(*it))
-      return true;
+    bool active = is_active(*it);
     bool changed = false;
-    if (it->ip != ip || it->port != port) {
-      it->ip = ip;
-      it->port = port;
-      it->endpoint = endpoint_of(*it);
+    if (it->stale_misses) {
+      it->stale_misses = 0;
       changed = true;
     }
     if (it->lost) {
       it->lost = false;
       changed = true;
+      if (!active && (it->state == DeviceState::disconnected ||
+                      it->state == DeviceState::error ||
+                      it->state == DeviceState::discovered)) {
+        it->state = DeviceState::discovered;
+        it->reason.clear();
+      }
     }
-    if (it->stale_misses) {
-      it->stale_misses = 0;
+    if (!active && (it->ip != ip || it->port != port)) {
+      it->ip = ip;
+      it->port = port;
+      it->endpoint = endpoint_of(*it);
       changed = true;
     }
     if (changed)
@@ -161,6 +168,8 @@ bool DeviceManager::add_wifi_tls(const std::string &instance,
   return true;
 }
 void DeviceManager::prune_wifi_tls(const std::vector<std::string> &present) {
+  if (!wifi_mdns_ready())
+    return;
   std::lock_guard<std::mutex> g(lock);
   bool changed = false;
   for (auto it = devices.begin(); it != devices.end();) {
@@ -171,14 +180,31 @@ void DeviceManager::prune_wifi_tls(const std::vector<std::string> &present) {
     bool seen = std::find(present.begin(), present.end(),
                           it->service_instance) != present.end();
     if (seen) {
+      bool was_lost = it->lost;
       if (it->stale_misses) {
         it->stale_misses = 0;
         changed = true;
+      }
+      if (it->lost) {
+        it->lost = false;
+        changed = true;
+      }
+      if (was_lost && !is_active(*it) &&
+          (it->state == DeviceState::disconnected ||
+           it->state == DeviceState::error ||
+           it->state == DeviceState::discovered)) {
+        it->state = DeviceState::discovered;
+        it->reason.clear();
       }
       ++it;
       continue;
     }
     if (is_active(*it)) {
+      ++it->stale_misses;
+      if (it->stale_misses < kTlsMissLimit) {
+        ++it;
+        continue;
+      }
       if (!it->lost) {
         it->lost = true;
         changed = true;
@@ -193,7 +219,7 @@ void DeviceManager::prune_wifi_tls(const std::vector<std::string> &present) {
       ++it;
       continue;
     }
-    if (++it->stale_misses >= 3) {
+    if (++it->stale_misses >= kTlsMissLimit) {
       it = devices.erase(it);
       changed = true;
     } else {
@@ -432,6 +458,7 @@ bool DeviceManager::submit_shell(const std::string &cmd, uint32_t *seq_out) {
     *seq_out = shell.seq;
   WorkItem item;
   item.type = WorkItem::Shell;
+  item.seq = shell.seq;
   item.cmd = cmd;
   {
     std::lock_guard<std::mutex> wg(work_lock);
@@ -445,13 +472,25 @@ bool DeviceManager::wait_shell(uint32_t seq, ShellView &out, int timeout_ms) {
   for (;;) {
     {
       std::lock_guard<std::mutex> g(lock);
-      if (shell.seq == seq && shell.done) {
+      if (shell.seq != seq) {
+        out = ShellView{};
+        out.seq = seq;
+        out.error = "结果已被新操作覆盖";
+        return false;
+      }
+      if (shell.done) {
         out = shell;
         return true;
       }
     }
     if (std::chrono::steady_clock::now() >= deadline) {
       std::lock_guard<std::mutex> g(lock);
+      if (shell.seq != seq) {
+        out = ShellView{};
+        out.seq = seq;
+        out.error = "结果已被新操作覆盖";
+        return false;
+      }
       out = shell;
       if (!out.done)
         out.error = "等待 Shell 结果超时";
@@ -534,6 +573,7 @@ bool DeviceManager::submit_action(const ActionRequest &req, uint32_t *seq_out) {
     *seq_out = action.seq;
   WorkItem item;
   item.type = WorkItem::Action;
+  item.seq = action.seq;
   item.action = req;
   {
     std::lock_guard<std::mutex> wg(work_lock);
@@ -547,13 +587,29 @@ bool DeviceManager::wait_action(uint32_t seq, ActionView &out, int timeout_ms) {
   for (;;) {
     {
       std::lock_guard<std::mutex> g(lock);
-      if (action.seq == seq && action.done) {
+      if (action.seq != seq) {
+        out = ActionView{};
+        out.seq = seq;
+        out.done = true;
+        out.failed = true;
+        out.error = "结果已被新操作覆盖";
+        return false;
+      }
+      if (action.done) {
         out = action;
         return true;
       }
     }
     if (std::chrono::steady_clock::now() >= deadline) {
       std::lock_guard<std::mutex> g(lock);
+      if (action.seq != seq) {
+        out = ActionView{};
+        out.seq = seq;
+        out.done = true;
+        out.failed = true;
+        out.error = "结果已被新操作覆盖";
+        return false;
+      }
       out = action;
       if (!out.done)
         out.error = "等待操作结果超时";
@@ -565,6 +621,17 @@ bool DeviceManager::wait_action(uint32_t seq, ActionView &out, int timeout_ms) {
 ActionView DeviceManager::action_view() const {
   std::lock_guard<std::mutex> g(lock);
   return action;
+}
+ActionStatus DeviceManager::action_status() const {
+  std::lock_guard<std::mutex> g(lock);
+  ActionStatus s;
+  s.busy = action.busy;
+  s.done = action.done;
+  s.failed = action.failed;
+  s.seq = action.seq;
+  s.exit_code = action.exit_code;
+  s.kind = action.kind;
+  return s;
 }
 void DeviceManager::fail_device(int id, const std::string &reason) {
   std::lock_guard<std::mutex> g(lock);
@@ -755,10 +822,31 @@ void DeviceManager::do_disconnect() {
   transport.reset();
   crypto.reset();
   std::lock_guard<std::mutex> g(lock);
+  {
+    std::lock_guard<std::mutex> wg(work_lock);
+    queue.erase(std::remove_if(queue.begin(), queue.end(),
+                               [](const WorkItem &w) {
+                                 return w.type == WorkItem::Shell ||
+                                        w.type == WorkItem::Action;
+                               }),
+                queue.end());
+  }
   int id = session_id;
   session_id = 0;
-  shell.busy = false;
-  action.busy = false;
+  if (shell.busy) {
+    shell.busy = false;
+    shell.done = true;
+    shell.error = "已断开";
+  }
+  if (action.busy) {
+    action.busy = false;
+    action.done = true;
+    action.failed = true;
+    action.error = "已断开";
+  }
+  std::vector<std::pair<std::string, std::string>>().swap(action.pairs);
+  std::vector<std::string>().swap(action.items);
+  std::string().swap(action.text);
   for (auto &d : devices) {
     if (d.lost) {
       if (d.id == id) {
@@ -777,7 +865,7 @@ void DeviceManager::do_disconnect() {
     }
   }
 }
-void DeviceManager::do_shell(const std::string &cmd) {
+void DeviceManager::do_shell(const std::string &cmd, uint32_t seq) {
   adb::ShellResult res;
   std::string err;
   bool ok = true;
@@ -795,15 +883,17 @@ void DeviceManager::do_shell(const std::string &cmd) {
   bool alive = transport && transport->is_connected();
   {
     std::lock_guard<std::mutex> g(lock);
-    shell.busy = false;
-    shell.done = true;
-    if (ok) {
-      shell.out = std::move(res.stdout_text);
-      shell.err = std::move(res.stderr_text);
-      shell.exit_code = res.exit_code;
-      shell.error.clear();
-    } else {
-      shell.error = err;
+    if (shell.seq == seq) {
+      shell.busy = false;
+      shell.done = true;
+      if (ok) {
+        shell.out = std::move(res.stdout_text);
+        shell.err = std::move(res.stderr_text);
+        shell.exit_code = res.exit_code;
+        shell.error.clear();
+      } else {
+        shell.error = err;
+      }
     }
   }
   if (!ok && !alive) {
@@ -825,13 +915,19 @@ void DeviceManager::do_shell(const std::string &cmd) {
     }
   }
 }
-void DeviceManager::do_action(const ActionRequest &req) {
+void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
   ActionView result;
   {
     std::lock_guard<std::mutex> g(lock);
-    result.seq = action.seq;
-    result.title = action.title;
-    result.kind = action.kind;
+    if (action.seq != seq) {
+      result.seq = seq;
+      result.title = action_title(req.kind);
+      result.kind = req.kind;
+    } else {
+      result.seq = action.seq;
+      result.title = action.title;
+      result.kind = action.kind;
+    }
   }
   bool ok = true;
   bool failed = false;
@@ -846,23 +942,46 @@ void DeviceManager::do_action(const ActionRequest &req) {
       switch (req.kind) {
       case ActionKind::DeviceInfo: {
         std::string stderr_all;
-        int last_exit = 0;
+        int first_nonzero_exit = 0;
+        auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(15000);
         for (size_t i = 0; i < adb::kDeviceInfoKeyCount; ++i) {
+          if (pending_disconnect_id.load() != 0) {
+            ok = false;
+            err = "已断开";
+            break;
+          }
+          auto now = std::chrono::steady_clock::now();
+          if (now >= deadline) {
+            ok = false;
+            err = "操作超时";
+            break;
+          }
+          int remaining = int(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  deadline - now)
+                  .count());
+          if (remaining <= 0) {
+            ok = false;
+            err = "操作超时";
+            break;
+          }
           std::string cmd;
           if (!adb::build_getprop(adb::kDeviceInfoKeys[i], cmd)) {
             ok = false;
             err = "参数无效";
             break;
           }
-          auto r = adb::run_shell(*conn, cmd, 10000);
+          auto r = adb::run_shell(*conn, cmd, remaining);
           result.pairs.emplace_back(adb::kDeviceInfoKeys[i],
                                     adb::trim(r.stdout_text));
-          last_exit = r.exit_code;
+          if (r.exit_code != 0 && first_nonzero_exit == 0)
+            first_nonzero_exit = r.exit_code;
           if (!r.stderr_text.empty())
             stderr_all += r.stderr_text;
         }
         if (ok) {
-          exit_code = last_exit;
+          exit_code = first_nonzero_exit;
           std::string se = adb::trim(stderr_all);
           if (!se.empty())
             err = se;
@@ -966,15 +1085,17 @@ void DeviceManager::do_action(const ActionRequest &req) {
   bool alive = transport && transport->is_connected();
   {
     std::lock_guard<std::mutex> g(lock);
-    action.busy = false;
-    action.done = true;
-    action.failed = failed;
-    action.pairs = std::move(result.pairs);
-    action.items = std::move(result.items);
-    action.text = std::move(result.text);
-    action.error = err;
-    action.exit_code = exit_code;
-    action.truncated = result.truncated;
+    if (action.seq == seq) {
+      action.busy = false;
+      action.done = true;
+      action.failed = failed;
+      action.pairs = std::move(result.pairs);
+      action.items = std::move(result.items);
+      action.text = std::move(result.text);
+      action.error = err;
+      action.exit_code = exit_code;
+      action.truncated = result.truncated;
+    }
   }
   if (!ok && !alive) {
     if (transport)
@@ -1029,9 +1150,9 @@ void DeviceManager::worker_loop() {
       else if (item.type == WorkItem::Disconnect)
         do_disconnect();
       else if (item.type == WorkItem::Shell)
-        do_shell(item.cmd);
+        do_shell(item.cmd, item.seq);
       else if (item.type == WorkItem::Action)
-        do_action(item.action);
+        do_action(item.action, item.seq);
       continue;
     }
     vTaskDelay(pdMS_TO_TICKS(50));

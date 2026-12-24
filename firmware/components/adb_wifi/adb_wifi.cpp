@@ -149,8 +149,12 @@ bool TcpTransport::open() {
       FD_SET(fd, &set);
       timeval tv = {slice / 1000, (slice % 1000) * 1000};
       int s = select(fd + 1, nullptr, &set, nullptr, &tv);
-      if (s < 0)
-        continue;
+      if (s < 0) {
+        if (errno == EINTR)
+          continue;
+        close();
+        return false;
+      }
       if (s > 0)
         break;
     }
