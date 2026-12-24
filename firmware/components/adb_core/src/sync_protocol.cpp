@@ -289,7 +289,7 @@ bool read_fail_payload(SyncChannel &ch, uint32_t len, OpState &st,
 } // namespace
 
 SyncResult sync_stat(SyncChannel &ch, const std::string &remote_path,
-                     SyncStat &out) {
+                     SyncStat &out, const SyncCancel &cancel) {
   SyncResult res;
   out = SyncStat{};
   if (!validate_sync_path(remote_path)) {
@@ -297,18 +297,20 @@ SyncResult sync_stat(SyncChannel &ch, const std::string &remote_path,
     return res;
   }
   OpState st;
-  if (!write_request(ch, STAT, remote_path, st, nullptr)) {
+  if (!write_request(ch, STAT, remote_path, st, cancel)) {
     res.error = st.error;
+    res.cancelled = st.cancelled;
     return res;
   }
   uint8_t h[8];
-  if (!read_exact(ch, h, sizeof(h), st, nullptr)) {
+  if (!read_exact(ch, h, sizeof(h), st, cancel)) {
     res.error = st.error;
+    res.cancelled = st.cancelled;
     return res;
   }
   uint32_t id = get32(h), value = get32(h + 4);
   if (id == FAIL) {
-    read_fail_payload(ch, value, st, nullptr);
+    read_fail_payload(ch, value, st, cancel);
     res.error = st.error;
     return res;
   }
@@ -317,8 +319,9 @@ SyncResult sync_stat(SyncChannel &ch, const std::string &remote_path,
     return res;
   }
   uint8_t rest[8];
-  if (!read_exact(ch, rest, sizeof(rest), st, nullptr)) {
+  if (!read_exact(ch, rest, sizeof(rest), st, cancel)) {
     res.error = st.error;
+    res.cancelled = st.cancelled;
     return res;
   }
   out.mode = value;
@@ -334,6 +337,13 @@ SyncResult sync_push(SyncChannel &ch, const std::string &remote_path,
   SyncResult res;
   if (!validate_sync_path(remote_path)) {
     res.error = "invalid sync path";
+    return res;
+  }
+  uint32_t file_type = mode & 0170000;
+  if (file_type == 0) {
+    mode = kSyncModeReg | (mode & 07777);
+  } else if (file_type != kSyncModeReg) {
+    res.error = "unsupported file mode";
     return res;
   }
   std::string spec = remote_path + "," + std::to_string(mode);
@@ -399,12 +409,14 @@ SyncResult sync_pull(SyncChannel &ch, const std::string &remote_path,
   res.total = expected_total;
   if (!validate_sync_path(remote_path)) {
     res.error = "invalid sync path";
+    sink.abort();
     return res;
   }
   OpState st;
   if (!write_request(ch, RECV, remote_path, st, cancel)) {
     res.error = st.error;
     res.cancelled = st.cancelled;
+    sink.abort();
     return res;
   }
   if (res.total && progress)

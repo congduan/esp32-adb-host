@@ -174,6 +174,7 @@ static lv_obj_t *files_cancel_btn = nullptr;
 static lv_obj_t *files_cancel_lbl = nullptr;
 static lv_obj_t *files_back_btn = nullptr;
 static uint32_t files_seen_seq = 0;
+static uint32_t files_target_seq = 0;
 static bool files_busy_cached = false;
 static bool files_cancelling = false;
 static std::string files_status_text;
@@ -451,7 +452,7 @@ static void show_device_info(int id);
 static void show_packages(int id, bool reuse = false);
 static void show_package(int id, const std::string &pkg);
 static void show_setting(int id, int index);
-static void show_files(int id);
+static void show_files(int id, bool show_latest = false);
 static void show_push_list(int id);
 static void update_actions_screen();
 static void update_device_info_screen();
@@ -1767,7 +1768,7 @@ static void name_confirm() {
     return;
   }
   close_name_pad();
-  update_files_screen();
+  show_files(current_id, true);
 }
 static void name_key_cb(lv_event_t *e) {
   intptr_t v = reinterpret_cast<intptr_t>(lv_event_get_user_data(e));
@@ -1865,6 +1866,8 @@ static void update_files_screen() {
   bool connected = d->state == DeviceState::connected;
   auto st = manager->file_status();
   if (st.busy) {
+    if (files_target_seq != st.seq)
+      files_target_seq = st.seq;
     if (!files_busy_cached) {
       files_busy_cached = true;
       files_cancelling = false;
@@ -1876,7 +1879,8 @@ static void update_files_screen() {
       set_files_status("正在取消...", COL_WARN);
   } else {
     files_busy_cached = false;
-    if (st.done && st.seq != 0 && st.seq != files_seen_seq) {
+    if (st.done && st.seq != 0 && st.seq == files_target_seq &&
+        st.seq != files_seen_seq) {
       auto fv = manager->file_view();
       files_seen_seq = st.seq;
       files_cancelling = false;
@@ -1898,10 +1902,11 @@ static void update_files_screen() {
     pct = int((st.bytes * 100) / st.bytes_total);
   if (pct > 100)
     pct = 100;
+  bool watching = st.seq != 0 && st.seq == files_target_seq;
   if (files_bar)
-    lv_bar_set_value(files_bar, pct, LV_ANIM_OFF);
+    lv_bar_set_value(files_bar, watching ? pct : 0, LV_ANIM_OFF);
   std::string pt;
-  if (st.seq == 0)
+  if (!watching)
     pt = "—";
   else {
     pt = "已传 " + format_bytes(st.bytes);
@@ -1987,12 +1992,16 @@ static void files_back_clicked(lv_event_t *) {
     return;
   show_device(current_id);
 }
-static void show_files(int id) {
+static void show_files(int id, bool show_latest) {
   close_overlays();
   current_screen = Screen::Files;
   current_id = id;
   reset_screen_refs();
   files_seen_seq = 0;
+  {
+    auto st0 = manager->file_status();
+    files_target_seq = show_latest ? st0.seq : (st0.busy ? st0.seq : 0);
+  }
   files_busy_cached = false;
   files_cancelling = false;
   files_tf_state = StorageState::NotStarted;
@@ -2007,7 +2016,7 @@ static void show_files(int id) {
   }
   auto *s = make_screen();
   make_label(s, "文件传输", &subtitle_font, 0xffffff, 240, 14);
-  files_tf_lbl = make_label(s, "TF 卡：...", &small_font, COL_MUTED, 300, 40);
+  files_tf_lbl = make_label(s, "TF 卡：...", &small_font, COL_MUTED, 256, 40);
   files_bar = lv_bar_create(s);
   lv_obj_set_size(files_bar, 260, 14);
   lv_obj_align(files_bar, LV_ALIGN_TOP_MID, 0, 68);
@@ -2087,7 +2096,7 @@ static void push_item_clicked(lv_event_t *e) {
     }
     return;
   }
-  show_files(current_id);
+  show_files(current_id, true);
 }
 static void push_back_clicked(lv_event_t *) { show_files(current_id); }
 static void show_push_list(int id) {
@@ -2114,7 +2123,7 @@ static void show_push_list(int id) {
   } else {
     sub = "TF 卡 · 共 " + std::to_string(push_items.size()) + " 个文件";
   }
-  push_sub = make_label(s, sub.c_str(), &small_font, sub_col, 320, 52);
+  push_sub = make_label(s, sub.c_str(), &small_font, sub_col, 288, 52);
   push_list = lv_obj_create(s);
   lv_obj_set_size(push_list, 300, 256);
   lv_obj_align(push_list, LV_ALIGN_TOP_MID, 0, 94);
@@ -2504,6 +2513,10 @@ static void task(void *) {
         update_setting_screen();
       } else if (current_screen == Screen::Files) {
         update_files_screen();
+      } else if (current_screen == Screen::PushList) {
+        auto devices = manager->snapshot();
+        if (!find_device(devices, current_id))
+          show_list();
       }
     }
     lv_timer_handler();

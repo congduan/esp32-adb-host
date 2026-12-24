@@ -8,6 +8,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- File transfer state is reset on disconnect and when re-entering the Files
+  page; sync SEND sends `S_IFREG | perm` and rejects non-regular modes;
+  early pull cancellation aborts the sink; `storage_error()` is race-free and
+  SPI3 is released when TF mount fails.
 - Wireless ADB connection now negotiates STLS over plaintext TCP before TLS 1.3.
 - Stable mDNS service identity, separate plaintext/TLS device entries, and one-shot auto-connect.
 - PSRAM TLS allocation, reduced PEM stack usage, and key regeneration/session cancellation races.

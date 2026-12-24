@@ -317,9 +317,44 @@ int main() {
     check(d.frames.size() == 3);
     check(d.frames[0].id == SEND &&
           std::string(d.frames[0].data.begin(), d.frames[0].data.end()) ==
-              "/sdcard/esp32-adb/hi.txt,420");
+              "/sdcard/esp32-adb/hi.txt,33188");
     check(d.frames[1].id == DATA && d.frames[1].data == Bytes({'h', 'i'}));
     check(d.frames[2].id == DONE && d.frames[2].value == 99);
+  }
+  // push mode normalization: explicit S_IFREG kept, symlink/non-regular rejected,
+  // and zero-byte file sends DONE without DATA.
+  {
+    MemChannel ch;
+    ch.feed(frame_bytes(OKAY, 0));
+    MemSource src(Bytes{});
+    auto res = sync_push(ch, "/sdcard/esp32-adb/empty", src, kSyncModeReg | 0600, 5);
+    check(res.ok && res.bytes == 0);
+    auto d = parse_frames(ch.out);
+    check(d.frames.size() == 2);
+    check(d.frames[0].id == SEND &&
+          std::string(d.frames[0].data.begin(), d.frames[0].data.end()) ==
+              "/sdcard/esp32-adb/empty,33152");
+    check(d.frames[1].id == DONE);
+
+    MemChannel ch2;
+    MemSource link_src(Bytes{'x'});
+    auto res2 = sync_push(ch2, "/sdcard/esp32-adb/l", link_src, 0120000 | 0777, 0);
+    check(!res2.ok && res2.error == "unsupported file mode" && ch2.out.empty());
+  }
+  // pull cancellation before RECV aborts the sink; zero-byte pull commits.
+  {
+    MemChannel ch;
+    MemSink sink;
+    auto res = sync_pull(ch, "/sdcard/esp32-adb/x", sink, 0, nullptr,
+                         []() { return true; });
+    check(!res.ok && res.cancelled && sink.aborted && !sink.committed);
+    check(ch.out.empty());
+
+    MemChannel ch2;
+    ch2.feed(frame_bytes(DONE, 0));
+    MemSink sink2;
+    auto res2 = sync_pull(ch2, "/sdcard/esp32-adb/empty", sink2, 0);
+    check(res2.ok && res2.bytes == 0 && sink2.committed && !sink2.aborted);
   }
   // push FAIL reason propagation.
   {
@@ -495,7 +530,7 @@ int main() {
       check(res.ok && res.bytes == 11);
       ch.close();
       check(!c.stream_open());
-      check(t.send_path == "/sdcard/esp32-adb/x,420");
+      check(t.send_path == "/sdcard/esp32-adb/x,33188");
       check(t.push_done && t.done_mtime == 7);
       check(std::string(t.pushed.begin(), t.pushed.end()) == "hello world");
     }

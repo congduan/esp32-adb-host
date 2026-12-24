@@ -28,6 +28,8 @@ constexpr uint32_t kSyncDataMax = 64 * 1024;
 constexpr uint32_t kSyncPathMax = 1024;
 constexpr size_t kSyncChunkSize = 8192;
 constexpr size_t kSyncNameMax = 96;
+// POSIX S_IFREG file-type bits; sync SEND expects (type << 12) | perms.
+constexpr uint32_t kSyncModeReg = 0100000;
 // Remote directory on the phone and mount prefix for the local TF card.
 constexpr const char *kRemoteDir = "/sdcard/esp32-adb/";
 constexpr const char *kLocalDir = "/sdcard/";
@@ -102,7 +104,7 @@ SyncResult sync_pull(SyncChannel &ch, const std::string &remote_path,
                      const SyncProgress &progress = nullptr,
                      const SyncCancel &cancel = nullptr);
 SyncResult sync_stat(SyncChannel &ch, const std::string &remote_path,
-                     SyncStat &out);
+                     SyncStat &out, const SyncCancel &cancel = nullptr);
 
 class AdbConnection;
 // SyncChannel backed by an AdbConnection "sync:" stream.

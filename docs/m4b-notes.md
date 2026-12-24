@@ -75,3 +75,13 @@
 - 主机测试只覆盖 sync 状态机（内存管道 + 假 ADB stream transport）、文件名清洗/路径构造与 `AdbSyncChannel` 适配，不覆盖真实 TF 卡文件系统（FATFS/rename/长文件名）与 Android 端文件权限行为。
 - 取消/总超时若发生在阻塞的 `AdbConnection` 读写中，需等待单块 5s 超时，且既有 `AdbConnection` 超时处理会关闭连接。
 - 设置页（AP SSID/密码、快捷命令编辑）未在本轮实现；M4 视觉打磨与真机验证仍待后续。
+
+## M4b 修复轮（独立审查后）
+
+- **传输状态与进度**：`do_disconnect()` 在空闲时复位 `file.done/failed/cancelled/bytes`；Files 页引入 `files_target_seq`，从设备页重新进入不再重放上一次的完成状态与进度，仅在提交新任务或正在传输时跟踪对应 `seq`。
+- **sync SEND mode**：统一规范化为 `S_IFREG | perm`（`kSyncModeReg | 0644`，线上值 `33188`），并拒绝符号链接等非普通文件类型位（`unsupported file mode`）。
+- **取消契约**：`sync_pull` 在路径校验失败与 `RECV` 写入失败/提前取消时也会调用 `sink.abort()`；`sync_stat` 增加取消回调参数，`do_file()` 在打开 `sync:` 流之前先检查取消，排队中已取消的任务不再发起流与阻塞 STAT。
+- **TF 卡**：`storage_error()` 仅在 `Error` 状态返回错误文本（避免与挂载任务写 `g_error` 竞争）；挂载失败释放 SPI3 总线。
+- **界面**：Files/PushList 顶部状态标签收窄到圆屏安全区（256/288 px）；PushList 纳入主循环的设备消失检查。
+- **测试补充**：mode 规范化/拒绝符号链接、0 字节 push/pull、pull 取消触发 `sink.abort()`。
+- 修复后主机测试 6 组全绿；`idf.py build` 通过，bin `0x1ed890`（+496 B），DIRAM 210,039 B（61.46%），Flash Code 1,376,782 B。真机边界同前（未验证）。

@@ -63,6 +63,7 @@ static void mount_task(void *) {
   if (err != ESP_OK) {
     set_error("挂载失败", err);
     ESP_LOGW(TAG, "TF mount failed: %s", esp_err_to_name(err));
+    spi_bus_free(SPI3_HOST);
     g_state.store(StorageState::Error, std::memory_order_release);
     vTaskDelete(nullptr);
     return;
@@ -106,7 +107,9 @@ const char *storage_status_text() {
   return "未知";
 }
 
-const char *storage_error() { return g_error; }
+const char *storage_error() {
+  return storage_state() == StorageState::Error ? g_error : "";
+}
 
 std::vector<StorageFile> storage_list(const char *dir, int max_entries) {
   std::vector<StorageFile> out;

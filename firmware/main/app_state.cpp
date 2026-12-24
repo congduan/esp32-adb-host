@@ -1036,6 +1036,13 @@ void DeviceManager::do_disconnect() {
     file.done = true;
     file.failed = true;
     file.error = "已断开";
+  } else {
+    file.done = false;
+    file.failed = false;
+    file.cancelled = false;
+    file.bytes = 0;
+    file.bytes_total = 0;
+    std::string().swap(file.error);
   }
   std::string().swap(file.local_name);
   std::string().swap(file.remote_name);
@@ -1358,6 +1365,9 @@ void DeviceManager::do_file(const FileRequest &req, uint32_t seq) {
     if (!adb::build_local_path(req.local_name, local_path) ||
         !adb::build_remote_path(req.remote_name, remote_path)) {
       err = "文件名无效";
+    } else if (cancel_cb()) {
+      cancelled = true;
+      err = cancel_reason();
     } else {
       adb::AdbSyncChannel ch(*conn, kFileIoTimeoutMs);
       if (!ch.open()) {
@@ -1366,7 +1376,7 @@ void DeviceManager::do_file(const FileRequest &req, uint32_t seq) {
         try {
           if (req.kind == FileKind::Pull) {
             adb::SyncStat st;
-            auto sr = adb::sync_stat(ch, remote_path, st);
+            auto sr = adb::sync_stat(ch, remote_path, st, cancel_cb);
             if (!sr.ok) {
               cancelled = sr.cancelled;
               err = sr.cancelled ? cancel_reason() : sr.error;
@@ -1413,7 +1423,8 @@ void DeviceManager::do_file(const FileRequest &req, uint32_t seq) {
                 err = "无法打开本地文件";
               } else {
                 FileSource src(f, total);
-                auto res = adb::sync_push(ch, remote_path, src, 0644,
+                auto res = adb::sync_push(ch, remote_path, src,
+                                          adb::kSyncModeReg | 0644,
                                           uint32_t(st.st_mtime), progress_cb,
                                           cancel_cb);
                 if (res.ok) {
