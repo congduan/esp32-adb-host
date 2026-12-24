@@ -1,4 +1,5 @@
 #include "adb_wifi.h"
+#include "adb_user_settings.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -15,6 +16,32 @@
 static const char *TAG = "wifi";
 static esp_netif_t *ap_netif = nullptr;
 static bool mdns_ready = false;
+static bool ap_running = false;
+static std::string boot_ssid;
+static std::string boot_password;
+
+static void fill_ap_config(wifi_config_t &ap, const std::string &ssid,
+                           const std::string &password) {
+  std::memset(&ap, 0, sizeof ap);
+  std::memcpy(ap.ap.ssid, ssid.data(), ssid.size());
+  ap.ap.ssid_len = static_cast<uint8_t>(ssid.size());
+  std::memcpy(ap.ap.password, password.data(), password.size());
+  ap.ap.channel = 6;
+  ap.ap.max_connection = 4;
+  ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
+}
+
+void wifi_set_boot_ap_config(const std::string &ssid,
+                             const std::string &password) {
+  if (!adb::is_valid_ap_ssid(ssid) || !adb::is_valid_ap_password(password)) {
+    ESP_LOGW(TAG, "ignoring invalid boot AP config; using Kconfig defaults");
+    boot_ssid.clear();
+    boot_password.clear();
+    return;
+  }
+  boot_ssid = ssid;
+  boot_password = password;
+}
 static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data) {
   if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
     auto *e = static_cast<wifi_event_ap_staconnected_t *>(data);
@@ -60,29 +87,70 @@ void wifi_start() {
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   if (esp_wifi_init(&cfg) != ESP_OK)
     return;
-  wifi_config_t ap = {};
-  strncpy((char *)ap.ap.ssid, CONFIG_ADB_AP_SSID, sizeof ap.ap.ssid - 1);
-  strncpy((char *)ap.ap.password, CONFIG_ADB_AP_PASSWORD,
-          sizeof ap.ap.password - 1);
-  ap.ap.ssid_len = strlen((char *)ap.ap.ssid);
-  ap.ap.channel = 6;
-  ap.ap.max_connection = 4;
-  ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
-  if (strlen(CONFIG_ADB_AP_PASSWORD) < 8) {
-    ESP_LOGE(TAG, "AP password must be 8-63 chars");
+  std::string ssid = boot_ssid.empty() ? CONFIG_ADB_AP_SSID : boot_ssid;
+  std::string password =
+      boot_password.empty() ? CONFIG_ADB_AP_PASSWORD : boot_password;
+  if (!adb::is_valid_ap_ssid(ssid)) {
+    ESP_LOGW(TAG, "invalid AP SSID; using Kconfig default");
+    ssid = CONFIG_ADB_AP_SSID;
+  }
+  if (!adb::is_valid_ap_password(password)) {
+    ESP_LOGE(TAG, "invalid AP password (must be 8-63 printable ASCII chars)");
     return;
   }
+  wifi_config_t ap = {};
+  fill_ap_config(ap, ssid, password);
   rc = esp_wifi_set_mode(WIFI_MODE_AP);
   if (rc == ESP_OK)
     rc = esp_wifi_set_config(WIFI_IF_AP, &ap);
   if (rc == ESP_OK)
     rc = esp_wifi_start();
-  ESP_LOGI(TAG, "SoftAP %s: %s", CONFIG_ADB_AP_SSID, esp_err_to_name(rc));
+  ap_running = (rc == ESP_OK);
+  ESP_LOGI(TAG, "SoftAP %s: %s", ssid.c_str(), esp_err_to_name(rc));
   if (rc == ESP_OK && mdns_ready && ap_netif) {
     esp_err_t mrc = mdns_netif_action(ap_netif, MDNS_EVENT_ENABLE_IP4);
     if (mrc != ESP_OK)
       ESP_LOGW(TAG, "mdns AP enable: %s", esp_err_to_name(mrc));
   }
+}
+
+bool wifi_apply_ap_config(const std::string &ssid,
+                          const std::string &password) {
+  if (!ap_running) {
+    ESP_LOGE(TAG, "cannot reconfigure AP: WiFi not running");
+    return false;
+  }
+  if (!adb::is_valid_ap_ssid(ssid) || !adb::is_valid_ap_password(password)) {
+    ESP_LOGE(TAG, "invalid AP credentials");
+    return false;
+  }
+  // esp_wifi_set_config() accepts a running AP interface and stores the new
+  // credentials without esp_wifi_stop()/esp_wifi_start(), so the netif and
+  // mDNS service remain alive. Start from the active config to keep channel
+  // and other driver-managed fields intact.
+  wifi_config_t cfg = {};
+  esp_err_t rc = esp_wifi_get_config(WIFI_IF_AP, &cfg);
+  if (rc != ESP_OK) {
+    ESP_LOGW(TAG, "get AP config: %s; using fresh defaults",
+             esp_err_to_name(rc));
+    std::memset(&cfg, 0, sizeof cfg);
+    cfg.ap.channel = 6;
+    cfg.ap.max_connection = 4;
+    cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+  }
+  std::memset(cfg.ap.ssid, 0, sizeof cfg.ap.ssid);
+  std::memcpy(cfg.ap.ssid, ssid.data(), ssid.size());
+  cfg.ap.ssid_len = static_cast<uint8_t>(ssid.size());
+  std::memset(cfg.ap.password, 0, sizeof cfg.ap.password);
+  std::memcpy(cfg.ap.password, password.data(), password.size());
+  rc = esp_wifi_set_config(WIFI_IF_AP, &cfg);
+  if (rc != ESP_OK) {
+    ESP_LOGE(TAG, "apply AP config failed: %s; old AP unchanged",
+             esp_err_to_name(rc));
+    return false;
+  }
+  ESP_LOGI(TAG, "SoftAP reconfigured to %s", ssid.c_str());
+  return true;
 }
 std::vector<WifiClient> wifi_scan_clients() {
   std::vector<WifiClient> out;

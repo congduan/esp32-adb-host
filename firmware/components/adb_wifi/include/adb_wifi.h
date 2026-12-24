@@ -15,6 +15,15 @@ struct MdnsService {
   uint16_t port = 0;
 };
 void wifi_start();
+// Sets the credentials used by wifi_start(); falls back to CONFIG_ADB_AP_*
+// when not called or when given invalid values.
+void wifi_set_boot_ap_config(const std::string &ssid,
+                             const std::string &password);
+// Applies new SoftAP credentials at runtime without stopping WiFi (so mDNS
+// stays up). Validates first; on failure the running AP configuration is
+// unchanged and false is returned.
+bool wifi_apply_ap_config(const std::string &ssid,
+                          const std::string &password);
 // Queries a PTR service (e.g. "_adb-tls-pairing", "_tcp") via mDNS.
 std::vector<MdnsService> wifi_mdns_query(const std::string &service,
                                          const std::string &proto,

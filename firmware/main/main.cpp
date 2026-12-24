@@ -1,5 +1,6 @@
 #include "adb_usb.h"
 #include "adb_wifi.h"
+#include "app_settings.h"
 #include "app_state.h"
 #include "board.h"
 #include "console.h"
@@ -31,6 +32,8 @@ extern "C" void app_main() {
   static PairingManager pairing;
   pairing.start(&manager, &keys);
   console_start(manager, pairing);
+  app_settings.load();
+  wifi_set_boot_ap_config(app_settings.ap_ssid(), app_settings.ap_password());
   wifi_start();
   usb_start(usb_changed, &manager);
   static board_display_t display;
