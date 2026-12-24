@@ -34,6 +34,7 @@ enum class Screen {
   Setting,
   Files,
   PushList,
+  AuthPrompt,
 };
 static Screen current_screen = Screen::List;
 static int current_id = -1;
@@ -162,6 +163,18 @@ static lv_obj_t *name_mode_lbl = nullptr;
 static std::string name_input;
 static bool name_shift = false;
 static bool name_symbols = false;
+
+// First-time authorization prompt screen.
+static lv_obj_t *auth_name = nullptr;
+static lv_obj_t *auth_fp = nullptr;
+static lv_obj_t *auth_countdown = nullptr;
+static lv_obj_t *auth_status = nullptr;
+static lv_obj_t *auth_button = nullptr;
+static lv_obj_t *auth_button_lbl = nullptr;
+static int auth_seconds_shown = -1;
+static bool auth_failed = false;
+static std::string auth_status_text;
+static std::string auth_button_text;
 
 // Files screen.
 static lv_obj_t *files_tf_lbl = nullptr;
@@ -428,6 +441,12 @@ static void reset_screen_refs() {
   pd_name = pd_status = pd_stop_btn = pd_stop_lbl = nullptr;
   set_title = set_ns = set_value = set_status = nullptr;
   set_edit_btn = set_del_btn = nullptr;
+  auth_name = auth_fp = auth_countdown = auth_status = nullptr;
+  auth_button = auth_button_lbl = nullptr;
+  auth_seconds_shown = -1;
+  auth_failed = false;
+  auth_status_text.clear();
+  auth_button_text.clear();
   files_tf_lbl = files_bar = files_prog_lbl = files_status_lbl = nullptr;
   files_pull_btn = files_push_btn = files_cancel_btn = nullptr;
   files_cancel_lbl = files_back_btn = nullptr;
@@ -454,6 +473,8 @@ static void show_package(int id, const std::string &pkg);
 static void show_setting(int id, int index);
 static void show_files(int id, bool show_latest = false);
 static void show_push_list(int id);
+static void show_auth_prompt(int id);
+static void update_auth_prompt_screen();
 static void update_actions_screen();
 static void update_device_info_screen();
 static void update_packages_screen();
@@ -816,6 +837,11 @@ static void update_device_screen() {
   if (!d) {
     close_overlays();
     show_list();
+    return;
+  }
+  auto prompt = manager->auth_prompt();
+  if (prompt.pending && prompt.device_id == current_id) {
+    show_auth_prompt(current_id);
     return;
   }
   if (dev_name)
@@ -1645,6 +1671,120 @@ static void update_setting_screen() {
     else
       lv_obj_remove_state(set_del_btn, LV_STATE_DISABLED);
   }
+}
+
+// ---------- Authorization prompt screen ----------
+static void auth_button_clicked(lv_event_t *) {
+  if (current_screen != Screen::AuthPrompt)
+    return;
+  if (auth_failed) {
+    show_device(current_id);
+    return;
+  }
+  if (manager)
+    manager->disconnect();
+  show_device(current_id);
+}
+static void update_auth_prompt_screen() {
+  if (current_screen != Screen::AuthPrompt)
+    return;
+  auto devices = manager->snapshot();
+  const Device *d = find_device(devices, current_id);
+  if (!d) {
+    show_list();
+    return;
+  }
+  if (d->state == DeviceState::connected) {
+    show_device(current_id);
+    return;
+  }
+  auto prompt = manager->auth_prompt();
+  bool pending = prompt.pending && prompt.device_id == current_id;
+  if (pending) {
+    if (auth_failed) {
+      auth_failed = false;
+      if (auth_countdown)
+        lv_obj_remove_flag(auth_countdown, LV_OBJ_FLAG_HIDDEN);
+    }
+    int sec = prompt.seconds_left;
+    if (sec != auth_seconds_shown) {
+      auth_seconds_shown = sec;
+      std::string text = "剩余 " + std::to_string(sec) + "s";
+      if (auth_countdown)
+        lv_label_set_text(auth_countdown, text.c_str());
+    }
+    if (!auth_status_text.empty()) {
+      auth_status_text.clear();
+      if (auth_status)
+        lv_label_set_text(auth_status, "");
+    }
+    if (auth_button_text != "取消") {
+      auth_button_text = "取消";
+      if (auth_button_lbl)
+        lv_label_set_text(auth_button_lbl, "取消");
+      if (auth_button)
+        lv_obj_remove_state(auth_button, LV_STATE_DISABLED);
+    }
+    return;
+  }
+  if (d->state == DeviceState::error ||
+      d->state == DeviceState::disconnected) {
+    if (!auth_failed) {
+      auth_failed = true;
+      std::string reason =
+          d->reason.empty() ? std::string("连接失败") : d->reason;
+      if (auth_countdown)
+        lv_obj_add_flag(auth_countdown, LV_OBJ_FLAG_HIDDEN);
+      auth_status_text = reason;
+      if (auth_status) {
+        lv_obj_set_style_text_color(auth_status, lv_color_hex(COL_ERR), 0);
+        lv_label_set_text(auth_status, reason.c_str());
+      }
+      auth_button_text = "返回";
+      if (auth_button_lbl)
+        lv_label_set_text(auth_button_lbl, "返回");
+      if (auth_button)
+        lv_obj_remove_state(auth_button, LV_STATE_DISABLED);
+    }
+    return;
+  }
+  // Wait for the handshake outcome to settle (avoid page thrashing).
+  if (auth_button)
+    lv_obj_add_state(auth_button, LV_STATE_DISABLED);
+}
+static void show_auth_prompt(int id) {
+  close_overlays();
+  current_screen = Screen::AuthPrompt;
+  current_id = id;
+  reset_screen_refs();
+  auto devices = manager->snapshot();
+  const Device *d = find_device(devices, id);
+  if (!d) {
+    show_list();
+    return;
+  }
+  auto *s = make_screen();
+  make_label(s, "等待手机授权", &subtitle_font, 0xffffff, 280, 24);
+  auth_name = make_label(s, d->name.c_str(), &body_font, 0xffffff, 280, 58);
+  auto k = manager->key_info();
+  std::string fp;
+  if (k.ready && k.fingerprint.size() >= 8) {
+    fp = "公钥指纹 " + k.fingerprint.substr(0, 8) + "\n" +
+         k.fingerprint.substr(8);
+  } else {
+    fp = "公钥指纹 生成中...";
+  }
+  auth_fp = make_label(s, fp.c_str(), &small_font, COL_MUTED, 280, 100);
+  make_label(s, "请在手机上点「允许 USB 调试」\n若未弹出，请检查线缆/解锁屏幕",
+             &body_font, 0xffffff, 280, 152);
+  auth_countdown = make_label(s, "剩余 60s", &subtitle_font, COL_WARN, 240, 218);
+  make_text_box(s, 300, 76, 256, &auth_status, &body_font, COL_ERR, 288, "");
+  auth_button = make_button(s, "取消", 180, 52, auth_button_clicked, nullptr,
+                            &body_font, &auth_button_lbl);
+  lv_obj_align(auth_button, LV_ALIGN_TOP_MID, 0, 350);
+  auth_button_text = "取消";
+  replace(s);
+  update_auth_prompt_screen();
 }
 
 // ---------- Files / sync transfer screens ----------
@@ -2517,6 +2657,8 @@ static void task(void *) {
         auto devices = manager->snapshot();
         if (!find_device(devices, current_id))
           show_list();
+      } else if (current_screen == Screen::AuthPrompt) {
+        update_auth_prompt_screen();
       }
     }
     lv_timer_handler();

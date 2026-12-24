@@ -147,6 +147,21 @@ KeyView DeviceManager::key_info() const {
   v.ready = keys->ready();
   return v;
 }
+AuthPrompt DeviceManager::auth_prompt() const {
+  std::lock_guard<std::mutex> g(lock);
+  AuthPrompt p = auth_prompt_;
+  if (p.pending) {
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  auth_deadline_ - std::chrono::steady_clock::now())
+                  .count();
+    p.seconds_left = ms > 0 ? int((ms + 999) / 1000) : 0;
+  }
+  return p;
+}
+bool DeviceManager::connect_cancel_cb(void *ctx) {
+  auto *m = static_cast<DeviceManager *>(ctx);
+  return m->connect_cancel.load() || m->pending_disconnect_id.load() != 0;
+}
 void DeviceManager::regen_key() {
   if (keys)
     keys->regenerate();
@@ -488,6 +503,7 @@ void DeviceManager::usb_detached() {
   }
 }
 bool DeviceManager::connect(int id) {
+  connect_cancel.store(false);
   std::lock_guard<std::mutex> g(lock);
   auto it = find_locked(devices, id);
   if (it == devices.end() || it->lost)
@@ -497,6 +513,9 @@ bool DeviceManager::connect(int id) {
   for (const auto &d : devices)
     if (is_active(d))
       return false;
+  auth_prompt_.pending = false;
+  cancelled_connect_id = 0;
+  cancelled_connect_reason.clear();
   it->state = DeviceState::connecting;
   it->reason = "连接中";
   ++generation_;
@@ -511,6 +530,11 @@ bool DeviceManager::connect(int id) {
 }
 void DeviceManager::disconnect() {
   file_cancel.store(true);
+  connect_cancel.store(true);
+  {
+    std::lock_guard<std::mutex> g(lock);
+    auth_prompt_.pending = false;
+  }
   WorkItem item;
   item.type = WorkItem::Disconnect;
   enqueue(std::move(item));
@@ -818,6 +842,8 @@ void DeviceManager::cancel_file() {
 }
 void DeviceManager::fail_device(int id, const std::string &reason) {
   std::lock_guard<std::mutex> g(lock);
+  if (auth_prompt_.pending && auth_prompt_.device_id == id)
+    auth_prompt_.pending = false;
   auto it = find_locked(devices, id);
   if (it == devices.end())
     return;
@@ -846,9 +872,20 @@ void DeviceManager::handle_adb_event(adb::HandshakeEvent ev) {
     it->state = DeviceState::authenticating;
     it->reason = "请在手机上允许 USB 调试";
     ++generation_;
+  } else if (ev == adb::HandshakeEvent::AwaitingAuthorization) {
+    it->state = DeviceState::authenticating;
+    it->reason = "请在手机上允许 USB 调试";
+    auth_prompt_.pending = true;
+    auth_prompt_.device_id = connecting_id;
+    ++auth_prompt_.seq;
+    auth_deadline_ = std::chrono::steady_clock::now() +
+                     std::chrono::milliseconds(adb::kAuthWaitMs);
+    ++generation_;
   } else if (ev == adb::HandshakeEvent::Connected) {
     it->state = DeviceState::connected;
     it->reason.clear();
+    if (auth_prompt_.pending && auth_prompt_.device_id == connecting_id)
+      auth_prompt_.pending = false;
     ++generation_;
   }
 }
@@ -916,12 +953,34 @@ void DeviceManager::do_connect(int id) {
   auto connection = std::make_unique<adb::AdbConnection>(*tr, *c);
   connecting_id = id;
   connection->set_event_callback(&DeviceManager::adb_event_cb, this);
+  connection->set_cancel_check(&DeviceManager::connect_cancel_cb, this);
   try {
-    connection->connect(10000);
+    connection->connect(10000, adb::kAuthWaitMs);
   } catch (const std::exception &e) {
     connecting_id = 0;
     tr->close();
-    std::string reason = std::string("握手失败: ") + e.what();
+    std::string err = e.what();
+    bool cancelled = connect_cancel.load() ||
+                     err.find("cancelled") != std::string::npos ||
+                     err.find("取消") != std::string::npos;
+    if (cancelled) {
+      const std::string reason = "已取消等待授权";
+      {
+        std::lock_guard<std::mutex> g(lock);
+        if (auth_prompt_.pending && auth_prompt_.device_id == id)
+          auth_prompt_.pending = false;
+        auto it = find_locked(devices, id);
+        if (it != devices.end()) {
+          it->state = DeviceState::disconnected;
+          it->reason = reason;
+          ++generation_;
+        }
+        cancelled_connect_id = id;
+        cancelled_connect_reason = reason;
+      }
+      return;
+    }
+    std::string reason = std::string("握手失败: ") + err;
     if (dev.tls) {
       auto detail = static_cast<TlsTransport *>(tr.get())->error();
       if (!detail.empty()) reason += " (TLS: " + detail + ")";
@@ -952,6 +1011,8 @@ void DeviceManager::do_connect(int id) {
   {
     std::lock_guard<std::mutex> g(lock);
     session_id = id;
+    if (auth_prompt_.pending && auth_prompt_.device_id == id)
+      auth_prompt_.pending = false;
     auto it = find_locked(devices, id);
     if (it != devices.end()) {
       it->state = DeviceState::connected;
@@ -1017,6 +1078,12 @@ void DeviceManager::do_disconnect() {
   }
   int id = session_id;
   session_id = 0;
+  int keep_id = cancelled_connect_id;
+  std::string keep_reason = cancelled_connect_reason;
+  cancelled_connect_id = 0;
+  cancelled_connect_reason.clear();
+  connect_cancel.store(false);
+  auth_prompt_.pending = false;
   if (shell.busy) {
     shell.busy = false;
     shell.done = true;
@@ -1049,6 +1116,12 @@ void DeviceManager::do_disconnect() {
   std::string().swap(file.message);
   file_cancel.store(false);
   for (auto &d : devices) {
+    if (d.id == keep_id && !d.lost) {
+      d.state = DeviceState::disconnected;
+      d.reason = keep_reason;
+      ++generation_;
+      continue;
+    }
     if (d.lost) {
       if (d.id == id) {
         d.state = DeviceState::discovered;

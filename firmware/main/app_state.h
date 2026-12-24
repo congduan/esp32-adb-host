@@ -137,6 +137,15 @@ struct KeyView {
   std::string fingerprint;
 };
 
+// Lightweight authorization-wait status polled by the UI every 30 ms; contains
+// no strings or vectors.
+struct AuthPrompt {
+  bool pending = false;
+  uint32_t seq = 0;
+  int device_id = 0;
+  int seconds_left = 0;
+};
+
 class DeviceManager {
   struct WorkItem {
     enum Type { Connect, Disconnect, Shell, Action, File } type;
@@ -160,9 +169,14 @@ class DeviceManager {
   ActionView action;
   FileView file;
   std::atomic<bool> file_cancel{false};
+  std::atomic<bool> connect_cancel{false};
   int session_id = 0; // protected by lock
   int connecting_id = 0; // worker-only
   std::atomic<int> pending_disconnect_id{0};
+  AuthPrompt auth_prompt_;
+  std::chrono::steady_clock::time_point auth_deadline_{};
+  int cancelled_connect_id = 0; // protected by lock
+  std::string cancelled_connect_reason; // protected by lock
 
   // Worker-only session objects.
   std::unique_ptr<adb::ITransport> transport;
@@ -182,6 +196,7 @@ class DeviceManager {
   static void adb_event_cb(void *ctx, adb::HandshakeEvent ev) {
     static_cast<DeviceManager *>(ctx)->handle_adb_event(ev);
   }
+  static bool connect_cancel_cb(void *ctx);
   void enqueue(WorkItem item);
 
 public:
@@ -191,6 +206,7 @@ public:
   std::vector<Device> snapshot();
   uint64_t generation();
   KeyView key_info() const;
+  AuthPrompt auth_prompt() const;
   bool add_wifi(const std::string &ip, uint16_t port);
   // Adds/updates a device discovered via mDNS _adb-tls-connect._tcp.
   bool add_wifi_tls(const std::string &instance, const std::string &ip,
