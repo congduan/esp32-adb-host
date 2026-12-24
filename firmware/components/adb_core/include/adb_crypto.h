@@ -15,25 +15,27 @@
  * limitations under the License.
  */
 #pragma once
-#include "adb_protocol.h"
 #include <memory>
 #include <string>
+
+#include "adb_protocol.h"
 namespace adb {
 class Crypto {
   struct Impl;
   std::unique_ptr<Impl> p;
 
-public:
+ public:
   Crypto();
   ~Crypto();
-  Crypto(const Crypto &) = delete;
-  Crypto &operator=(const Crypto &) = delete;
+  Crypto(const Crypto&) = delete;
+  Crypto& operator=(const Crypto&) = delete;
   void generate_rsa2048();
-  void import_pem(const std::string &);
+  void import_pem(const std::string&);
   std::string export_pem() const;
-  Bytes adb_sign_token(const Bytes &);
+  std::string cert_pem() const;
+  Bytes adb_sign_token(const Bytes&);
   std::string encode_adb_public_key() const;
   // First 16 lowercase hex digits of SHA-256 over the base64 ADB public key.
   std::string public_key_fingerprint() const;
 };
-} // namespace adb
+}  // namespace adb
