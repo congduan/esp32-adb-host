@@ -1,4 +1,4 @@
-set(ADB_SOURCES src/adb_connection.cpp src/adb_crypto.cpp src/adb_packet.cpp src/shell_protocol.cpp src/sync_protocol.cpp)
+set(ADB_SOURCES src/adb_connection.cpp src/adb_crypto.cpp src/adb_packet.cpp src/shell_protocol.cpp src/sync_protocol.cpp src/ed25519_group.cpp src/spake2.cpp src/pairing_auth.cpp src/pairing_connection.cpp)
 if(COMMAND idf_component_register)
  idf_component_register(SRCS ${ADB_SOURCES} INCLUDE_DIRS include REQUIRES mbedtls)
  target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_17)
