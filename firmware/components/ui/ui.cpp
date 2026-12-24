@@ -20,7 +20,69 @@ static DeviceManager *manager = nullptr;
 static PairingManager *pairing = nullptr;
 static board_display_t *panel = nullptr;
 static SemaphoreHandle_t done = nullptr;
-static lv_font_t body_font, small_font, title_font, subtitle_font, shell_font;
+static lv_font_t body_font, small_font, subtitle_font, shell_font;
+
+// ---------- M4e design tokens (480x480 circular AMOLED) ----------
+// The panel is a circle of radius 240 centered at (240, 240): the usable
+// chord width at vertical offset dy is 2 * sqrt(240^2 - dy^2). The centered
+// 320x320 square (x/y 80..400) stays inside the circle (chord at y=80/400 is
+// ~358 px). The shared header band (y=46, 260 px wide) sits on a ~283 px
+// chord; the shared back button (y=396..448, 210 px wide) on a ~240 px chord.
+static constexpr int kScreenSize = 480;
+static constexpr int kScreenCenter = 240;
+static constexpr int kScreenRadius = 240;
+static constexpr int kSafeSquare = 320;
+static constexpr int kEdgeMargin = 8;
+static constexpr int kHeaderY = 46;
+static constexpr int kHeaderW = 260;
+static constexpr int kBackY = 396;
+static constexpr int kBackW = 210;
+static constexpr int kBackH = 52;
+static constexpr int kGapXs = 4;
+static constexpr int kGapSm = 6;
+static constexpr int kGapMd = 8;
+static constexpr int kGapLg = 12;
+static constexpr int kRadiusCard = 12;
+static constexpr int kRadiusDot = 6;
+static constexpr int kPadSm = 4;
+static constexpr int kPadMd = 8;
+static constexpr int kBtnH = 48;
+static constexpr int kBtnH52 = 52;
+static constexpr int kBtnH56 = 56;
+static constexpr int kKeypadKeyH = 56;
+static constexpr int kTouchMin = 48;
+static constexpr int kPanelW = 310;
+static constexpr int kRowW = 300;
+static constexpr int kLabelW = 290;
+static constexpr int kTextBoxW = 320;
+static constexpr int kActionBtnW = 286;
+static constexpr int kOverlayOpa = 235;
+static_assert(kScreenRadius * 2 == kScreenSize, "round screen geometry");
+static_assert(kScreenCenter == kScreenRadius, "round screen center");
+static_assert(kSafeSquare <= kScreenSize && kEdgeMargin > 0, "safe square");
+static_assert(kBackH >= kTouchMin && kBtnH >= kTouchMin, "touch target");
+
+static constexpr uint32_t COL_PRIMARY = 0x4c8dff;
+static constexpr uint32_t COL_SUCCESS = 0x34c759;
+static constexpr uint32_t COL_WARN = 0xff9f0a;
+static constexpr uint32_t COL_ERR = 0xff453a;
+static constexpr uint32_t COL_MUTED = 0x9aa4b2;
+static constexpr uint32_t COL_CARD = 0x1a2230;
+static constexpr uint32_t COL_PANEL = 0x10141a;
+static constexpr uint32_t COL_TEXT = 0xffffff;
+static constexpr uint32_t COL_TEXT_SOFT = 0xe6edf3;
+static constexpr uint32_t COL_DISABLED = 0x11151c;
+static constexpr uint32_t COL_OFFLINE = 0x8e8e93;
+static constexpr uint32_t COL_ACTION_BG = 0x263246;
+static constexpr uint32_t COL_ACTION_BORDER = 0x3a4a63;
+static constexpr uint32_t COL_DANGER_BG = 0x6e2020;
+
+// Three text size tiers: small (14 px), body (16 px), title (20 px); the
+// monospace shell font shares the 16 px tier.
+static const lv_font_t *const FONT_SMALL = &small_font;
+static const lv_font_t *const FONT_BODY = &body_font;
+static const lv_font_t *const FONT_TITLE = &subtitle_font;
+static const lv_font_t *const FONT_MONO = &shell_font;
 
 enum class Screen {
   List,
@@ -98,8 +160,8 @@ static lv_obj_t *pkg_list = nullptr;
 static lv_obj_t *pkg_spacer = nullptr;
 static lv_obj_t *pkg_empty = nullptr;
 static constexpr int kPkgRowSlots = 8;
-static constexpr int kPkgRowH = 52;
-static constexpr int kPkgRowBtnH = 48;
+static constexpr int kPkgRowH = kBtnH + kGapXs;
+static constexpr int kPkgRowBtnH = kBtnH;
 static lv_obj_t *pkg_rows[kPkgRowSlots] = {};
 static lv_obj_t *pkg_row_lbls[kPkgRowSlots] = {};
 static int pkg_row_idx[kPkgRowSlots] = {};
@@ -144,9 +206,10 @@ static std::string pair_shown_payload;
 static uint16_t *qr_buf = nullptr;
 static uint8_t qr_temp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
 static uint8_t qr_code[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
-static constexpr int kQrTargetPx = 240;
+static constexpr int kQrTargetPx = 190;
 static constexpr int kQrMaxPx = 300;
 static constexpr int kQrMaxVersion = 10;
+static constexpr int kQrY = 74;
 
 static lv_obj_t *shell_title = nullptr;
 static lv_obj_t *shell_dev_lbl = nullptr;
@@ -196,7 +259,7 @@ static uint32_t files_target_seq = 0;
 static bool files_busy_cached = false;
 static bool files_cancelling = false;
 static std::string files_status_text;
-static uint32_t files_status_color = 0x9aa4b2;
+static uint32_t files_status_color = COL_MUTED;
 static std::string files_tf_text;
 static std::string files_prog_text;
 static StorageState files_tf_state = StorageState::NotStarted;
@@ -209,20 +272,12 @@ static lv_obj_t *push_list = nullptr;
 static lv_obj_t *push_spacer = nullptr;
 static lv_obj_t *push_empty = nullptr;
 static constexpr int kPushRowSlots = 8;
-static constexpr int kPushRowH = 52;
-static constexpr int kPushRowBtnH = 48;
+static constexpr int kPushRowH = kBtnH + kGapXs;
+static constexpr int kPushRowBtnH = kBtnH;
 static lv_obj_t *push_rows[kPushRowSlots] = {};
 static lv_obj_t *push_row_lbls[kPushRowSlots] = {};
 static int push_row_idx[kPushRowSlots] = {};
 static std::vector<StorageFile> push_items;
-
-static constexpr uint32_t COL_PRIMARY = 0x4c8dff;
-static constexpr uint32_t COL_SUCCESS = 0x34c759;
-static constexpr uint32_t COL_WARN = 0xff9f0a;
-static constexpr uint32_t COL_ERR = 0xff453a;
-static constexpr uint32_t COL_MUTED = 0x9aa4b2;
-static constexpr uint32_t COL_CARD = 0x1a2230;
-static constexpr uint32_t COL_PANEL = 0x10141a;
 
 static const char *kPresets[] = {
     "getprop ro.product.model",
@@ -256,10 +311,27 @@ static void touch(lv_indev_t *, lv_indev_data_t *d) {
 static lv_obj_t *make_screen() {
   auto *s = lv_obj_create(nullptr);
   lv_obj_set_style_bg_color(s, lv_color_black(), 0);
-  lv_obj_set_style_text_color(s, lv_color_white(), 0);
-  lv_obj_set_style_text_font(s, &body_font, 0);
+  lv_obj_set_style_text_color(s, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_font(s, FONT_BODY, 0);
   lv_obj_remove_flag(s, LV_OBJ_FLAG_SCROLLABLE);
   return s;
+}
+static void style_plain_box(lv_obj_t *o) {
+  lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(o, 0, 0);
+  lv_obj_set_style_pad_all(o, 0, 0);
+  lv_obj_set_scrollbar_mode(o, LV_SCROLLBAR_MODE_OFF);
+}
+static void style_card_box(lv_obj_t *o, uint32_t bg, int radius) {
+  lv_obj_set_style_bg_color(o, lv_color_hex(bg), 0);
+  lv_obj_set_style_radius(o, radius, 0);
+  lv_obj_set_style_border_width(o, 0, 0);
+  lv_obj_set_scrollbar_mode(o, LV_SCROLLBAR_MODE_OFF);
+}
+static void style_action_button(lv_obj_t *b) {
+  lv_obj_set_style_bg_color(b, lv_color_hex(COL_ACTION_BG), 0);
+  lv_obj_set_style_border_width(b, 1, 0);
+  lv_obj_set_style_border_color(b, lv_color_hex(COL_ACTION_BORDER), 0);
 }
 static lv_obj_t *make_label(lv_obj_t *parent, const char *text,
                             const lv_font_t *font, uint32_t color, int width,
@@ -293,18 +365,18 @@ static lv_obj_t *make_button(lv_obj_t *parent, const char *text, int w, int h,
                              bool wrap = false) {
   auto *b = lv_button_create(parent);
   lv_obj_set_size(b, w, h);
-  lv_obj_set_style_radius(b, 12, 0);
+  lv_obj_set_style_radius(b, kRadiusCard, 0);
   lv_obj_set_style_bg_color(b, lv_color_hex(COL_CARD), 0);
   lv_obj_set_style_bg_color(b, lv_color_hex(COL_PRIMARY), LV_STATE_PRESSED);
-  lv_obj_set_style_bg_color(b, lv_color_hex(0x11151c), LV_STATE_DISABLED);
-  lv_obj_set_style_pad_all(b, 4, 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(COL_DISABLED), LV_STATE_DISABLED);
+  lv_obj_set_style_pad_all(b, kPadSm, 0);
   auto *l = lv_label_create(b);
   lv_label_set_text(l, text);
-  lv_obj_set_style_text_font(l, font ? font : &body_font, 0);
-  lv_obj_set_style_text_color(l, lv_color_white(), 0);
+  lv_obj_set_style_text_font(l, font ? font : FONT_BODY, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(COL_TEXT), 0);
   if (wrap) {
     lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_width(l, w - 12);
+    lv_obj_set_width(l, w - 2 * kGapSm);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
   }
   lv_obj_center(l);
@@ -321,16 +393,34 @@ static lv_obj_t *make_text_box(lv_obj_t *parent, int w, int h, int y,
   auto *box = lv_obj_create(parent);
   lv_obj_set_size(box, w, h);
   lv_obj_align(box, LV_ALIGN_TOP_MID, 0, y);
-  lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(box, 0, 0);
-  lv_obj_set_style_pad_all(box, 0, 0);
+  style_plain_box(box);
   lv_obj_set_scroll_dir(box, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
   auto *l = make_flex_label(box, text ? text : "", font, color, label_w);
   lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 0);
   if (label_out)
     *label_out = l;
   return box;
+}
+static lv_obj_t *make_header(lv_obj_t *parent, const char *text) {
+  return make_label(parent, text, FONT_TITLE, COL_TEXT, kHeaderW, kHeaderY);
+}
+static lv_obj_t *make_back_button(lv_obj_t *parent, lv_event_cb_t cb) {
+  auto *b = make_button(parent, "返回", kBackW, kBackH, cb, nullptr, FONT_BODY);
+  lv_obj_align(b, LV_ALIGN_TOP_MID, 0, kBackY);
+  return b;
+}
+static lv_obj_t *make_overlay(lv_event_cb_t bg_cb) {
+  auto *o = lv_obj_create(lv_screen_active());
+  lv_obj_set_size(o, kScreenSize, kScreenSize);
+  lv_obj_align(o, LV_ALIGN_CENTER, 0, 0);
+  lv_obj_set_style_bg_color(o, lv_color_black(), 0);
+  lv_obj_set_style_bg_opa(o, kOverlayOpa, 0);
+  lv_obj_set_style_border_width(o, 0, 0);
+  lv_obj_set_style_radius(o, 0, 0);
+  lv_obj_set_style_pad_all(o, 0, 0);
+  lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(o, bg_cb, LV_EVENT_CLICKED, nullptr);
+  return o;
 }
 static void replace(lv_obj_t *s) {
   auto *old = lv_screen_active();
@@ -345,7 +435,7 @@ static const Device *find_device(const std::vector<Device> &v, int id) {
 }
 static uint32_t state_color(const Device &d) {
   if (d.lost)
-    return 0x8e8e93;
+    return COL_OFFLINE;
   switch (d.state) {
   case DeviceState::discovered:
     return COL_PRIMARY;
@@ -357,9 +447,9 @@ static uint32_t state_color(const Device &d) {
   case DeviceState::error:
     return COL_ERR;
   case DeviceState::disconnected:
-    return 0x8e8e93;
+    return COL_OFFLINE;
   }
-  return 0x8e8e93;
+  return COL_OFFLINE;
 }
 static std::string status_text(const Device &d) {
   if (d.lost) {
@@ -504,24 +594,21 @@ static void show_list() {
   current_id = -1;
   reset_screen_refs();
   auto *s = make_screen();
-  make_label(s, "ADB 设备", &title_font, 0xffffff, 240, 46);
-  auto *pair_btn = make_button(s, "配对新设备", 210, 48, pair_clicked);
+  make_header(s, "ADB 设备");
+  auto *pair_btn = make_button(s, "配对新设备", 210, kBtnH, pair_clicked);
   lv_obj_align(pair_btn, LV_ALIGN_TOP_MID, 0, 96);
   auto *list = lv_obj_create(s);
   lv_obj_set_size(list, 280, 164);
   lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 152);
-  lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(list, 0, 0);
-  lv_obj_set_style_pad_all(list, 0, 0);
-  lv_obj_set_style_pad_row(list, 6, 0);
+  style_plain_box(list);
+  lv_obj_set_style_pad_row(list, kGapSm, 0);
   lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_scroll_dir(list, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
   auto devices = manager->snapshot();
   if (devices.empty()) {
     auto *l = lv_label_create(list);
     lv_label_set_text(l, "手机连接热点 esp32-adb\n后在这里出现");
-    lv_obj_set_style_text_font(l, &body_font, 0);
+    lv_obj_set_style_text_font(l, FONT_BODY, 0);
     lv_obj_set_style_text_color(l, lv_color_hex(COL_MUTED), 0);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(l, 260);
@@ -530,8 +617,7 @@ static void show_list() {
     for (auto &d : devices) {
       auto *card = lv_button_create(list);
       lv_obj_set_size(card, 276, 60);
-      lv_obj_set_style_radius(card, 12, 0);
-      lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), 0);
+      style_card_box(card, COL_CARD, kRadiusCard);
       lv_obj_set_style_bg_color(card, lv_color_hex(COL_PRIMARY),
                                 LV_STATE_PRESSED);
       lv_obj_set_style_pad_all(card, 0, 0);
@@ -542,25 +628,25 @@ static void show_list() {
                          (d.lost ? " · lost" : "");
       auto *l = lv_label_create(card);
       lv_label_set_text(l, text.c_str());
-      lv_obj_set_style_text_font(l, &body_font, 0);
-      lv_obj_set_style_text_color(l, lv_color_white(), 0);
+      lv_obj_set_style_text_font(l, FONT_BODY, 0);
+      lv_obj_set_style_text_color(l, lv_color_hex(COL_TEXT), 0);
       lv_obj_set_width(l, 224);
       lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
-      lv_obj_align(l, LV_ALIGN_LEFT_MID, 12, 0);
+      lv_obj_align(l, LV_ALIGN_LEFT_MID, kGapLg, 0);
       auto *dot = lv_obj_create(card);
       lv_obj_set_size(dot, 12, 12);
-      lv_obj_set_style_radius(dot, 6, 0);
+      lv_obj_set_style_radius(dot, kRadiusDot, 0);
       lv_obj_set_style_border_width(dot, 0, 0);
       lv_obj_set_style_pad_all(dot, 0, 0);
       lv_obj_set_style_bg_color(dot, lv_color_hex(state_color(d)), 0);
-      lv_obj_align(dot, LV_ALIGN_RIGHT_MID, -12, 0);
+      lv_obj_align(dot, LV_ALIGN_RIGHT_MID, -kGapLg, 0);
       lv_obj_remove_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
       lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
       lv_obj_add_event_cb(card, card_clicked, LV_EVENT_CLICKED,
                           reinterpret_cast<void *>(intptr_t(d.id)));
     }
   }
-  auto *refresh = make_button(s, "刷新", 180, 48, refresh_clicked);
+  auto *refresh = make_button(s, "刷新", 180, kBtnH, refresh_clicked);
   lv_obj_align(refresh, LV_ALIGN_TOP_MID, 0, 326);
   replace(s);
   rendered_gen = manager->generation();
@@ -575,33 +661,21 @@ static void keypad_bg_cb(lv_event_t *e) {
 static void open_keypad_impl(KeypadMode mode, const char *title,
                              const std::string &initial, bool decimal) {
   close_keypad();
-  auto *s = lv_screen_active();
   keypad_mode = mode;
   keypad_decimal = decimal;
   keypad_input = initial;
   bool value_mode = mode == KeypadMode::SettingValue;
-  keypad = lv_obj_create(s);
-  lv_obj_set_size(keypad, 480, 480);
-  lv_obj_align(keypad, LV_ALIGN_CENTER, 0, 0);
-  lv_obj_set_style_bg_color(keypad, lv_color_black(), 0);
-  lv_obj_set_style_bg_opa(keypad, 235, 0);
-  lv_obj_set_style_border_width(keypad, 0, 0);
-  lv_obj_set_style_radius(keypad, 0, 0);
-  lv_obj_set_style_pad_all(keypad, 0, 0);
-  lv_obj_remove_flag(keypad, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_event_cb(keypad, keypad_bg_cb, LV_EVENT_CLICKED, nullptr);
-  make_label(keypad, title, &body_font, 0xffffff, 320, 66);
+  keypad = make_overlay(keypad_bg_cb);
+  make_label(keypad, title, FONT_BODY, COL_TEXT, 300, 66);
   keypad_input_lbl =
       make_label(keypad, keypad_input.c_str(),
-                 value_mode ? &body_font : &title_font, 0xffffff, 360, 88);
+                 value_mode ? FONT_BODY : FONT_TITLE, COL_TEXT, 340, 88);
   auto *grid = lv_obj_create(keypad);
   lv_obj_set_size(grid, value_mode ? 274 : 204, value_mode ? 180 : 242);
   lv_obj_align(grid, LV_ALIGN_TOP_MID, 0, 116);
-  lv_obj_set_style_bg_opa(grid, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(grid, 0, 0);
-  lv_obj_set_style_pad_all(grid, 0, 0);
-  lv_obj_set_style_pad_row(grid, 6, 0);
-  lv_obj_set_style_pad_column(grid, 6, 0);
+  style_plain_box(grid);
+  lv_obj_set_style_pad_row(grid, kGapSm, 0);
+  lv_obj_set_style_pad_column(grid, kGapSm, 0);
   lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
   lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
   const char *keys[] = {"1", "2", "3", "4", "5", "6",
@@ -620,17 +694,17 @@ static void open_keypad_impl(KeypadMode mode, const char *title,
       label = keys[i];
       val = i < 9 ? i + 1 : (i == 9 ? 0 : (i == 10 ? -1 : -2));
     }
-    const lv_font_t *f = (i < 10) ? &subtitle_font : &body_font;
-    auto *b = make_button(grid, label, 64, 56, keypad_cb,
+    const lv_font_t *f = (i < 10) ? FONT_TITLE : FONT_BODY;
+    auto *b = make_button(grid, label, 64, kKeypadKeyH, keypad_cb,
                           reinterpret_cast<void *>(val), f);
     (void)b;
   }
   if (value_mode) {
-    auto *confirm = make_button(keypad, "确认", 120, 48, keypad_cb,
+    auto *confirm = make_button(keypad, "确认", 120, kBtnH, keypad_cb,
                                 reinterpret_cast<void *>(intptr_t(-2)));
     lv_obj_align(confirm, LV_ALIGN_TOP_MID, 0, 306);
   }
-  auto *cancel = make_button(keypad, "取消", 90, 48, keypad_cb,
+  auto *cancel = make_button(keypad, "取消", 90, kBtnH, keypad_cb,
                              reinterpret_cast<void *>(intptr_t(-3)));
   lv_obj_align(cancel, LV_ALIGN_TOP_MID, 0, 364);
 }
@@ -757,7 +831,7 @@ static void keypad_cb(lv_event_t *e) {
     return;
   }
   if (keypad_input_lbl) {
-    lv_obj_set_style_text_color(keypad_input_lbl, lv_color_white(), 0);
+    lv_obj_set_style_text_color(keypad_input_lbl, lv_color_hex(COL_TEXT), 0);
     lv_label_set_text(keypad_input_lbl,
                       keypad_input.empty() ? "_" : keypad_input.c_str());
   }
@@ -818,22 +892,12 @@ static void confirm_yes_cb(lv_event_t *) {
 static void open_confirm(ConfirmAction act, const std::string &msg) {
   close_confirm();
   confirm_action = act;
-  auto *s = lv_screen_active();
-  confirm_overlay = lv_obj_create(s);
-  lv_obj_set_size(confirm_overlay, 480, 480);
-  lv_obj_align(confirm_overlay, LV_ALIGN_CENTER, 0, 0);
-  lv_obj_set_style_bg_color(confirm_overlay, lv_color_black(), 0);
-  lv_obj_set_style_bg_opa(confirm_overlay, 235, 0);
-  lv_obj_set_style_border_width(confirm_overlay, 0, 0);
-  lv_obj_set_style_radius(confirm_overlay, 0, 0);
-  lv_obj_set_style_pad_all(confirm_overlay, 0, 0);
-  lv_obj_remove_flag(confirm_overlay, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_event_cb(confirm_overlay, confirm_bg_cb, LV_EVENT_CLICKED,
-                      nullptr);
-  make_label(confirm_overlay, msg.c_str(), &body_font, 0xffffff, 320, 120);
-  auto *yes = make_button(confirm_overlay, "确认", 130, 52, confirm_yes_cb);
+  confirm_overlay = make_overlay(confirm_bg_cb);
+  make_text_box(confirm_overlay, kTextBoxW, 140, 100, nullptr, FONT_BODY,
+                COL_TEXT, kTextBoxW, msg.c_str());
+  auto *yes = make_button(confirm_overlay, "确认", 130, kBtnH52, confirm_yes_cb);
   lv_obj_align(yes, LV_ALIGN_TOP_MID, -72, 280);
-  auto *no = make_button(confirm_overlay, "取消", 130, 52, confirm_no_cb);
+  auto *no = make_button(confirm_overlay, "取消", 130, kBtnH52, confirm_no_cb);
   lv_obj_align(no, LV_ALIGN_TOP_MID, 72, 280);
 }
 static void update_device_screen() {
@@ -857,7 +921,7 @@ static void update_device_screen() {
     lv_label_set_text(dev_sub, (d->transport + " · " + d->endpoint).c_str());
   if (dev_status) {
     lv_label_set_text(dev_status, status_text(*d).c_str());
-    uint32_t col = 0xffffff;
+    uint32_t col = COL_TEXT;
     if (d->state == DeviceState::error)
       col = COL_ERR;
     else if (d->state == DeviceState::connecting ||
@@ -972,43 +1036,39 @@ static void show_device(int id) {
     return;
   }
   auto *s = make_screen();
-  dev_name = make_label(s, d->name.c_str(), &subtitle_font, 0xffffff, 280, 44);
+  dev_name = make_label(s, d->name.c_str(), FONT_TITLE, COL_TEXT, kHeaderW,
+                        kHeaderY);
   dev_sub = make_label(s, (d->transport + " · " + d->endpoint).c_str(),
-                       &body_font, COL_MUTED, 300, 74);
+                       FONT_BODY, COL_MUTED, 300, 74);
   dev_info_box = lv_obj_create(s);
-  lv_obj_set_size(dev_info_box, 310, 76);
+  lv_obj_set_size(dev_info_box, kPanelW, 76);
   lv_obj_align(dev_info_box, LV_ALIGN_TOP_MID, 0, 100);
-  lv_obj_set_style_bg_opa(dev_info_box, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(dev_info_box, 0, 0);
-  lv_obj_set_style_pad_all(dev_info_box, 0, 0);
+  style_plain_box(dev_info_box);
   lv_obj_set_style_pad_row(dev_info_box, 2, 0);
   lv_obj_set_flex_flow(dev_info_box, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_scroll_dir(dev_info_box, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(dev_info_box, LV_SCROLLBAR_MODE_OFF);
-  dev_status =
-      make_flex_label(dev_info_box, "", &body_font, 0xffffff, 300);
-  dev_fp = make_flex_label(dev_info_box, "", &small_font, COL_MUTED, 300);
-  int y1 = 178, y2 = 230, y3 = 282, y4 = 334;
+  dev_status = make_flex_label(dev_info_box, "", FONT_BODY, COL_TEXT, kRowW);
+  dev_fp = make_flex_label(dev_info_box, "", FONT_SMALL, COL_MUTED, kRowW);
+  int y1 = 178, y2 = 230, y3 = 282;
   if (!d->usb) {
-    dev_port_btn = make_button(s, "端口 5555", 148, 48, port_clicked);
+    dev_port_btn = make_button(s, "端口 5555", 148, kBtnH, port_clicked);
     lv_obj_align(dev_port_btn, LV_ALIGN_TOP_MID, -78, y1);
     dev_port_lbl = lv_obj_get_child(dev_port_btn, 0);
-    dev_connect_btn = make_button(s, "连接", 148, 48, connect_clicked,
-                                  nullptr, &body_font, &dev_connect_lbl);
+    dev_connect_btn = make_button(s, "连接", 148, kBtnH, connect_clicked,
+                                  nullptr, FONT_BODY, &dev_connect_lbl);
     lv_obj_align(dev_connect_btn, LV_ALIGN_TOP_MID, 78, y1);
   } else {
-    dev_connect_btn = make_button(s, "连接", 210, 48, connect_clicked,
-                                  nullptr, &body_font, &dev_connect_lbl);
+    dev_connect_btn = make_button(s, "连接", 210, kBtnH, connect_clicked,
+                                  nullptr, FONT_BODY, &dev_connect_lbl);
     lv_obj_align(dev_connect_btn, LV_ALIGN_TOP_MID, 0, y1);
   }
-  dev_shell_btn = make_button(s, "Shell", 148, 48, shell_clicked);
+  dev_shell_btn = make_button(s, "Shell", 148, kBtnH, shell_clicked);
   lv_obj_align(dev_shell_btn, LV_ALIGN_TOP_MID, -78, y2);
-  dev_actions_btn = make_button(s, "快捷操作", 148, 48, actions_clicked);
+  dev_actions_btn = make_button(s, "快捷操作", 148, kBtnH, actions_clicked);
   lv_obj_align(dev_actions_btn, LV_ALIGN_TOP_MID, 78, y2);
-  dev_files_btn = make_button(s, "文件传输", 210, 48, files_clicked);
+  dev_files_btn = make_button(s, "文件传输", 210, kBtnH, files_clicked);
   lv_obj_align(dev_files_btn, LV_ALIGN_TOP_MID, 0, y3);
-  auto *back = make_button(s, "返回", 210, 48, back_clicked);
-  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, y4);
+  make_back_button(s, back_clicked);
   replace(s);
   update_device_screen();
 }
@@ -1106,59 +1166,50 @@ static void show_actions(int id) {
     return;
   }
   auto *s = make_screen();
-  make_label(s, "快捷操作", &subtitle_font, 0xffffff, 260, 26);
-  act_dev_lbl = make_label(s, d->name.c_str(), &body_font, COL_MUTED, 320, 56);
+  make_header(s, "快捷操作");
+  act_dev_lbl = make_label(s, d->name.c_str(), FONT_BODY, COL_MUTED, 320, 74);
   auto *scroll = lv_obj_create(s);
-  lv_obj_set_size(scroll, 310, 300);
-  lv_obj_align(scroll, LV_ALIGN_TOP_MID, 0, 86);
-  lv_obj_set_style_bg_opa(scroll, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(scroll, 0, 0);
-  lv_obj_set_style_pad_all(scroll, 0, 0);
-  lv_obj_set_style_pad_row(scroll, 6, 0);
+  lv_obj_set_size(scroll, kPanelW, 276);
+  lv_obj_align(scroll, LV_ALIGN_TOP_MID, 0, 104);
+  style_plain_box(scroll);
+  lv_obj_set_style_pad_row(scroll, kGapSm, 0);
   lv_obj_set_flex_flow(scroll, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(scroll, LV_SCROLLBAR_MODE_OFF);
   auto add_card = [&](int h) -> lv_obj_t * {
     auto *c = lv_obj_create(scroll);
-    lv_obj_set_size(c, 300, h);
-    lv_obj_set_style_bg_color(c, lv_color_hex(COL_CARD), 0);
-    lv_obj_set_style_radius(c, 12, 0);
-    lv_obj_set_style_border_width(c, 0, 0);
-    lv_obj_set_style_pad_all(c, 6, 0);
-    lv_obj_set_style_pad_row(c, 4, 0);
+    lv_obj_set_size(c, kRowW, h);
+    style_card_box(c, COL_CARD, kRadiusCard);
+    lv_obj_set_style_pad_all(c, kGapSm, 0);
+    lv_obj_set_style_pad_row(c, kGapXs, 0);
     lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
     return c;
   };
-  auto style_action_button = [](lv_obj_t *b) {
-    lv_obj_set_style_bg_color(b, lv_color_hex(0x263246), 0);
-    lv_obj_set_style_border_width(b, 1, 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(0x3a4a63), 0);
-  };
   auto *c1 = add_card(84);
-  make_flex_label(c1, "设备信息", &small_font, COL_MUTED, 286);
+  make_flex_label(c1, "设备信息", FONT_SMALL, COL_MUTED, kActionBtnW);
   auto *info_btn =
-      make_button(c1, "查看设备信息", 286, 52, act_info_clicked);
+      make_button(c1, "查看设备信息", kActionBtnW, kBtnH52, act_info_clicked);
   style_action_button(info_btn);
   act_buttons.push_back(info_btn);
   auto *c2 = add_card(84);
-  make_flex_label(c2, "应用", &small_font, COL_MUTED, 286);
-  auto *pkg_btn = make_button(c2, "应用包列表", 286, 52, act_packages_clicked);
+  make_flex_label(c2, "应用", FONT_SMALL, COL_MUTED, kActionBtnW);
+  auto *pkg_btn =
+      make_button(c2, "应用包列表", kActionBtnW, kBtnH52, act_packages_clicked);
   style_action_button(pkg_btn);
   act_buttons.push_back(pkg_btn);
   auto *c3 = add_card(310);
-  make_flex_label(c3, "设置项", &small_font, COL_MUTED, 286);
+  make_flex_label(c3, "设置项", FONT_SMALL, COL_MUTED, kActionBtnW);
   for (int i = 0; i < kSettingPresetCount; ++i) {
     const auto &p = kSettingPresets[i];
     std::string text = std::string(p.label) + " · " + p.key + "\n" + p.ns;
-    auto *b = make_button(c3, text.c_str(), 286, 52, act_preset_clicked,
-                          reinterpret_cast<void *>(intptr_t(i)), &small_font,
+    auto *b = make_button(c3, text.c_str(), kActionBtnW, kBtnH52,
+                          act_preset_clicked,
+                          reinterpret_cast<void *>(intptr_t(i)), FONT_SMALL,
                           nullptr, true);
     style_action_button(b);
     act_buttons.push_back(b);
   }
-  auto *back = make_button(s, "返回", 160, 48, act_back_clicked);
-  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 396);
+  make_back_button(s, act_back_clicked);
   replace(s);
   update_actions_screen();
 }
@@ -1196,21 +1247,17 @@ static void show_device_info(int id) {
     return;
   }
   auto *s = make_screen();
-  make_label(s, "设备信息", &subtitle_font, 0xffffff, 260, 28);
+  make_header(s, "设备信息");
   info_cont = lv_obj_create(s);
-  lv_obj_set_size(info_cont, 310, 300);
+  lv_obj_set_size(info_cont, kPanelW, 300);
   lv_obj_align(info_cont, LV_ALIGN_TOP_MID, 0, 80);
-  lv_obj_set_style_bg_color(info_cont, lv_color_hex(COL_PANEL), 0);
-  lv_obj_set_style_radius(info_cont, 12, 0);
-  lv_obj_set_style_border_width(info_cont, 0, 0);
-  lv_obj_set_style_pad_all(info_cont, 8, 0);
-  lv_obj_set_style_pad_row(info_cont, 8, 0);
+  style_card_box(info_cont, COL_PANEL, kRadiusCard);
+  lv_obj_set_style_pad_all(info_cont, kPadMd, 0);
+  lv_obj_set_style_pad_row(info_cont, kPadMd, 0);
   lv_obj_set_flex_flow(info_cont, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_scroll_dir(info_cont, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(info_cont, LV_SCROLLBAR_MODE_OFF);
-  make_flex_label(info_cont, "读取中...", &body_font, COL_MUTED, 290);
-  auto *back = make_button(s, "返回", 160, 48, info_back_clicked);
-  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 396);
+  make_flex_label(info_cont, "读取中...", FONT_BODY, COL_MUTED, kLabelW);
+  make_back_button(s, info_back_clicked);
   ActionRequest req;
   req.kind = ActionKind::DeviceInfo;
   uint32_t seq = 0;
@@ -1219,7 +1266,8 @@ static void show_device_info(int id) {
     info_submitted = true;
   } else {
     lv_obj_clean(info_cont);
-    make_flex_label(info_cont, "无法读取：未连接或忙碌", &body_font, COL_ERR, 290);
+    make_flex_label(info_cont, "无法读取：未连接或忙碌", FONT_BODY, COL_ERR,
+                    kLabelW);
   }
   replace(s);
   update_device_info_screen();
@@ -1239,8 +1287,8 @@ static void update_device_info_screen() {
     info_submitted = false;
     if (info_cont) {
       lv_obj_clean(info_cont);
-      make_flex_label(info_cont, "结果已被新操作覆盖", &body_font, COL_ERR,
-                      290);
+      make_flex_label(info_cont, "结果已被新操作覆盖", FONT_BODY, COL_ERR,
+                      kLabelW);
     }
     return;
   }
@@ -1256,18 +1304,19 @@ static void update_device_info_screen() {
     std::string e = action_error_text(av);
     if (!e.empty())
       text += ": " + e;
-    make_flex_label(info_cont, text.c_str(), &body_font, COL_ERR, 290);
+    make_flex_label(info_cont, text.c_str(), FONT_BODY, COL_ERR, kLabelW);
     return;
   }
   for (const auto &p : av.pairs) {
     std::string line = p.first + ": " + (p.second.empty() ? "(空)" : p.second);
-    auto *l = make_flex_label(info_cont, line.c_str(), &body_font, 0xffffff, 290);
+    auto *l = make_flex_label(info_cont, line.c_str(), FONT_BODY, COL_TEXT,
+                              kLabelW);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_LEFT, 0);
   }
   if (av.failed) {
     std::string e = action_error_text(av);
     if (!e.empty())
-      make_flex_label(info_cont, e.c_str(), &small_font, COL_ERR, 290);
+      make_flex_label(info_cont, e.c_str(), FONT_SMALL, COL_ERR, kLabelW);
   }
 }
 
@@ -1336,29 +1385,24 @@ static void show_packages(int id, bool reuse) {
     return;
   }
   auto *s = make_screen();
-  make_label(s, "应用包", &subtitle_font, 0xffffff, 260, 24);
-  pkg_count = make_label(s, "读取中...", &small_font, COL_MUTED, 320, 52);
+  make_header(s, "应用包");
+  pkg_count = make_label(s, "读取中...", FONT_SMALL, COL_MUTED, 320, 74);
   pkg_list = lv_obj_create(s);
-  lv_obj_set_size(pkg_list, 300, 256);
-  lv_obj_align(pkg_list, LV_ALIGN_TOP_MID, 0, 94);
-  lv_obj_set_style_bg_opa(pkg_list, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(pkg_list, 0, 0);
-  lv_obj_set_style_pad_all(pkg_list, 0, 0);
+  lv_obj_set_size(pkg_list, kRowW, 256);
+  lv_obj_align(pkg_list, LV_ALIGN_TOP_MID, 0, 100);
+  style_plain_box(pkg_list);
   lv_obj_set_scroll_dir(pkg_list, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(pkg_list, LV_SCROLLBAR_MODE_OFF);
   lv_obj_add_flag(pkg_list, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_event_cb(pkg_list, pkg_scroll_cb, LV_EVENT_SCROLL, nullptr);
   pkg_spacer = lv_obj_create(pkg_list);
   lv_obj_set_size(pkg_spacer, 1, 0);
-  lv_obj_set_style_bg_opa(pkg_spacer, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(pkg_spacer, 0, 0);
-  lv_obj_set_style_pad_all(pkg_spacer, 0, 0);
+  style_plain_box(pkg_spacer);
   lv_obj_remove_flag(pkg_spacer, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_remove_flag(pkg_spacer, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_set_pos(pkg_spacer, 0, 0);
   for (int i = 0; i < kPkgRowSlots; ++i) {
-    auto *btn = make_button(pkg_list, "", 300, kPkgRowBtnH, pkg_item_clicked,
-                            nullptr, &small_font, nullptr, true);
+    auto *btn = make_button(pkg_list, "", kRowW, kPkgRowBtnH, pkg_item_clicked,
+                            nullptr, FONT_SMALL, nullptr, true);
     lv_obj_set_user_data(btn, reinterpret_cast<void *>(intptr_t(i)));
     lv_obj_set_pos(btn, 0, i * kPkgRowH);
     lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
@@ -1366,11 +1410,10 @@ static void show_packages(int id, bool reuse) {
     pkg_row_lbls[i] = lv_obj_get_child(btn, 0);
     pkg_row_idx[i] = -1;
   }
-  pkg_empty = make_flex_label(pkg_list, "", &body_font, COL_MUTED, 290);
+  pkg_empty = make_flex_label(pkg_list, "", FONT_BODY, COL_MUTED, kLabelW);
   lv_obj_align(pkg_empty, LV_ALIGN_TOP_MID, 0, 0);
   lv_obj_add_flag(pkg_empty, LV_OBJ_FLAG_HIDDEN);
-  auto *back = make_button(s, "返回", 150, 48, pkg_back_clicked);
-  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 406);
+  make_back_button(s, pkg_back_clicked);
   if (have_cache) {
     replace(s);
     render_packages();
@@ -1504,19 +1547,18 @@ static void show_package(int id, const std::string &pkg) {
     return;
   }
   auto *s = make_screen();
-  make_label(s, "包操作", &subtitle_font, 0xffffff, 260, 32);
-  make_text_box(s, 320, 76, 70, &pd_name, &body_font, 0xffffff, 310,
+  make_header(s, "包操作");
+  make_text_box(s, kTextBoxW, 76, 76, &pd_name, FONT_BODY, COL_TEXT, 310,
                 pkg.c_str());
-  pd_stop_btn = make_button(s, "强制停止", 240, 56, pd_stop_clicked, nullptr,
-                            &body_font, &pd_stop_lbl);
+  pd_stop_btn = make_button(s, "强制停止", 240, kBtnH56, pd_stop_clicked,
+                            nullptr, FONT_BODY, &pd_stop_lbl);
   lv_obj_align(pd_stop_btn, LV_ALIGN_TOP_MID, 0, 160);
-  lv_obj_set_style_bg_color(pd_stop_btn, lv_color_hex(0x6e2020), 0);
+  lv_obj_set_style_bg_color(pd_stop_btn, lv_color_hex(COL_DANGER_BG), 0);
   lv_obj_set_style_bg_color(pd_stop_btn, lv_color_hex(COL_ERR),
                             LV_STATE_PRESSED);
-  make_text_box(s, 320, 130, 244, &pd_status, &body_font, COL_MUTED, 310,
+  make_text_box(s, kTextBoxW, 130, 244, &pd_status, FONT_BODY, COL_MUTED, 310,
                 "尚未执行");
-  auto *back = make_button(s, "返回", 160, 48, pd_back_clicked);
-  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 396);
+  make_back_button(s, pd_back_clicked);
   replace(s);
   update_package_screen();
 }
@@ -1612,19 +1654,19 @@ static void show_setting(int id, int index) {
   }
   const auto &p = kSettingPresets[index];
   auto *s = make_screen();
-  make_label(s, "设置项", &subtitle_font, 0xffffff, 260, 28);
-  set_title = make_label(s, p.key, &body_font, 0xffffff, 320, 58);
+  make_header(s, "设置项");
+  set_title = make_label(s, p.key, FONT_BODY, COL_TEXT, 320, 74);
   std::string ns = std::string("namespace · ") + p.ns;
-  set_ns = make_label(s, ns.c_str(), &small_font, COL_MUTED, 320, 86);
-  make_text_box(s, 320, 70, 112, &set_value, &subtitle_font, 0xffffff, 310,
+  set_ns = make_label(s, ns.c_str(), FONT_SMALL, COL_MUTED, 320, 98);
+  make_text_box(s, kTextBoxW, 70, 122, &set_value, FONT_TITLE, COL_TEXT, 310,
                 "当前值: 读取中...");
-  make_text_box(s, 320, 70, 188, &set_status, &body_font, COL_MUTED, 310, "");
-  set_edit_btn = make_button(s, "修改", 130, 52, set_edit_clicked);
-  lv_obj_align(set_edit_btn, LV_ALIGN_TOP_MID, -72, 270);
-  set_del_btn = make_button(s, "删除", 130, 52, set_delete_clicked);
-  lv_obj_align(set_del_btn, LV_ALIGN_TOP_MID, 72, 270);
-  auto *back = make_button(s, "返回", 160, 48, set_back_clicked);
-  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 396);
+  make_text_box(s, kTextBoxW, 70, 198, &set_status, FONT_BODY, COL_MUTED, 310,
+                "");
+  set_edit_btn = make_button(s, "修改", 130, kBtnH52, set_edit_clicked);
+  lv_obj_align(set_edit_btn, LV_ALIGN_TOP_MID, -72, 278);
+  set_del_btn = make_button(s, "删除", 130, kBtnH52, set_delete_clicked);
+  lv_obj_align(set_del_btn, LV_ALIGN_TOP_MID, 72, 278);
+  make_back_button(s, set_back_clicked);
   ActionRequest req;
   req.kind = ActionKind::SettingsGet;
   req.ns = p.ns;
@@ -1893,19 +1935,19 @@ static void show_auth_prompt(int id) {
     return;
   }
   auto *s = make_screen();
-  make_label(s, "等待手机授权", &subtitle_font, 0xffffff, 280, 24);
-  auth_name = make_label(s, d->name.c_str(), &body_font, 0xffffff, 280, 58);
+  make_header(s, "等待手机授权");
+  auth_name = make_label(s, d->name.c_str(), FONT_BODY, COL_TEXT, kHeaderW, 74);
   lv_label_set_long_mode(auth_name, LV_LABEL_LONG_MODE_DOTS);
   lv_obj_set_height(auth_name, 24);
   std::string fp = auth_fingerprint_text();
-  auth_fp = make_label(s, fp.c_str(), &small_font, COL_MUTED, 280, 100);
+  auth_fp = make_label(s, fp.c_str(), FONT_SMALL, COL_MUTED, 280, 102);
   make_label(s, "请在手机上点「允许 USB 调试」\n若未弹出，请检查线缆/解锁屏幕",
-             &body_font, 0xffffff, 280, 152);
-  auth_countdown = make_label(s, "剩余 60s", &subtitle_font, COL_WARN, 240, 218);
-  make_text_box(s, 300, 76, 256, &auth_status, &body_font, COL_ERR, 288, "");
-  auth_button = make_button(s, "取消", 180, 52, auth_button_clicked, nullptr,
-                            &body_font, &auth_button_lbl);
-  lv_obj_align(auth_button, LV_ALIGN_TOP_MID, 0, 350);
+             FONT_BODY, COL_TEXT, 280, 152);
+  auth_countdown = make_label(s, "剩余 60s", FONT_TITLE, COL_WARN, 240, 218);
+  make_text_box(s, 300, 76, 256, &auth_status, FONT_BODY, COL_ERR, 288, "");
+  auth_button = make_button(s, "取消", kBackW, kBackH, auth_button_clicked,
+                            nullptr, FONT_BODY, &auth_button_lbl);
+  lv_obj_align(auth_button, LV_ALIGN_TOP_MID, 0, kBackY);
   auth_button_text = "取消";
   replace(s);
   update_auth_prompt_screen();
@@ -1970,7 +2012,7 @@ static void files_refresh_tf(bool force_free) {
 static void name_update_input() {
   if (!name_input_lbl)
     return;
-  lv_obj_set_style_text_color(name_input_lbl, lv_color_white(), 0);
+  lv_obj_set_style_text_color(name_input_lbl, lv_color_hex(COL_TEXT), 0);
   lv_label_set_text(name_input_lbl,
                     name_input.empty() ? "_" : name_input.c_str());
   lv_obj_t *box = lv_obj_get_parent(name_input_lbl);
@@ -1986,7 +2028,7 @@ static void name_build_keys() {
   lv_obj_clean(name_grid);
   lv_obj_set_height(name_grid, name_symbols ? 100 : 204);
   auto add_key = [&](const char *label, intptr_t val, const lv_font_t *font) {
-    make_button(name_grid, label, 50, 48, name_key_cb,
+    make_button(name_grid, label, 50, kBtnH, name_key_cb,
                 reinterpret_cast<void *>(val), font);
   };
   if (!name_symbols) {
@@ -1995,20 +2037,20 @@ static void name_build_keys() {
       for (const char *p = rows[r]; *p; ++p) {
         char c = name_shift ? char(*p - 'a' + 'A') : *p;
         char label[2] = {c, 0};
-        add_key(label, intptr_t((unsigned char)c), &subtitle_font);
+        add_key(label, intptr_t((unsigned char)c), FONT_TITLE);
       }
     }
-    add_key(name_shift ? "小写" : "大写", -4, &small_font);
-    add_key("删除", -1, &small_font);
+    add_key(name_shift ? "小写" : "大写", -4, FONT_SMALL);
+    add_key("删除", -1, FONT_SMALL);
   } else {
     const char *rows[2] = {"1234567", "890._-"};
     for (int r = 0; r < 2; ++r) {
       for (const char *p = rows[r]; *p; ++p) {
         char label[2] = {*p, 0};
-        add_key(label, intptr_t((unsigned char)*p), &subtitle_font);
+        add_key(label, intptr_t((unsigned char)*p), FONT_TITLE);
       }
     }
-    add_key("删除", -1, &small_font);
+    add_key("删除", -1, FONT_SMALL);
   }
 }
 static void name_confirm() {
@@ -2070,43 +2112,30 @@ static void name_mode_cb(lv_event_t *) {
 }
 static void open_name_pad() {
   close_overlays();
-  name_pad = lv_obj_create(lv_screen_active());
-  lv_obj_set_size(name_pad, 480, 480);
-  lv_obj_align(name_pad, LV_ALIGN_CENTER, 0, 0);
-  lv_obj_set_style_bg_color(name_pad, lv_color_black(), 0);
-  lv_obj_set_style_bg_opa(name_pad, 235, 0);
-  lv_obj_set_style_border_width(name_pad, 0, 0);
-  lv_obj_set_style_radius(name_pad, 0, 0);
-  lv_obj_set_style_pad_all(name_pad, 0, 0);
-  lv_obj_remove_flag(name_pad, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_event_cb(name_pad, name_pad_bg_cb, LV_EVENT_CLICKED, nullptr);
-  make_label(name_pad, "输入远端文件名", &body_font, 0xffffff, 240, 16);
-  make_text_box(name_pad, 270, 44, 42, &name_input_lbl, &subtitle_font,
-                0xffffff, 258, "_");
+  name_pad = make_overlay(name_pad_bg_cb);
+  make_label(name_pad, "输入远端文件名", FONT_BODY, COL_TEXT, 240, 44);
+  make_text_box(name_pad, 270, 44, 70, &name_input_lbl, FONT_TITLE, COL_TEXT,
+                258, "_");
   name_grid = lv_obj_create(name_pad);
   lv_obj_set_size(name_grid, 374, 204);
-  lv_obj_align(name_grid, LV_ALIGN_TOP_MID, 0, 94);
-  lv_obj_set_style_bg_opa(name_grid, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(name_grid, 0, 0);
-  lv_obj_set_style_pad_all(name_grid, 0, 0);
-  lv_obj_set_style_pad_row(name_grid, 4, 0);
-  lv_obj_set_style_pad_column(name_grid, 4, 0);
+  lv_obj_align(name_grid, LV_ALIGN_TOP_MID, 0, 118);
+  style_plain_box(name_grid);
+  lv_obj_set_style_pad_row(name_grid, kGapXs, 0);
+  lv_obj_set_style_pad_column(name_grid, kGapXs, 0);
   lv_obj_set_flex_flow(name_grid, LV_FLEX_FLOW_ROW_WRAP);
   lv_obj_remove_flag(name_grid, LV_OBJ_FLAG_SCROLLABLE);
   auto *bottom = lv_obj_create(name_pad);
-  lv_obj_set_size(bottom, 320, 48);
-  lv_obj_align(bottom, LV_ALIGN_TOP_MID, 0, 308);
-  lv_obj_set_style_bg_opa(bottom, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(bottom, 0, 0);
-  lv_obj_set_style_pad_all(bottom, 0, 0);
-  lv_obj_set_style_pad_column(bottom, 8, 0);
+  lv_obj_set_size(bottom, 320, kBtnH);
+  lv_obj_align(bottom, LV_ALIGN_TOP_MID, 0, 330);
+  style_plain_box(bottom);
+  lv_obj_set_style_pad_column(bottom, kGapMd, 0);
   lv_obj_set_flex_flow(bottom, LV_FLEX_FLOW_ROW);
   lv_obj_remove_flag(bottom, LV_OBJ_FLAG_SCROLLABLE);
-  make_button(bottom, "123", 96, 48, name_mode_cb, nullptr, nullptr,
+  make_button(bottom, "123", 96, kBtnH, name_mode_cb, nullptr, FONT_BODY,
               &name_mode_lbl);
-  make_button(bottom, "确认", 100, 48, name_key_cb,
+  make_button(bottom, "确认", 100, kBtnH, name_key_cb,
               reinterpret_cast<void *>(intptr_t(-2)));
-  make_button(bottom, "取消", 100, 48, name_key_cb,
+  make_button(bottom, "取消", 100, kBtnH, name_key_cb,
               reinterpret_cast<void *>(intptr_t(-3)));
   name_build_keys();
   name_update_input();
@@ -2279,28 +2308,27 @@ static void show_files(int id, bool show_latest) {
     return;
   }
   auto *s = make_screen();
-  make_label(s, "文件传输", &subtitle_font, 0xffffff, 240, 14);
-  files_tf_lbl = make_label(s, "TF 卡：...", &small_font, COL_MUTED, 256, 40);
+  make_header(s, "文件传输");
+  files_tf_lbl = make_label(s, "TF 卡：...", FONT_SMALL, COL_MUTED, 280, 74);
   files_bar = lv_bar_create(s);
   lv_obj_set_size(files_bar, 260, 14);
-  lv_obj_align(files_bar, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_align(files_bar, LV_ALIGN_TOP_MID, 0, 120);
   lv_bar_set_range(files_bar, 0, 100);
   lv_bar_set_value(files_bar, 0, LV_ANIM_OFF);
   lv_obj_set_style_bg_color(files_bar, lv_color_hex(COL_CARD), LV_PART_MAIN);
   lv_obj_set_style_bg_color(files_bar, lv_color_hex(COL_PRIMARY),
                             LV_PART_INDICATOR);
-  files_prog_lbl = make_label(s, "—", &small_font, COL_MUTED, 300, 88);
-  make_text_box(s, 320, 110, 112, &files_status_lbl, &body_font, COL_MUTED, 310,
-                "");
-  files_pull_btn = make_button(s, "从手机拉取", 148, 48, files_pull_clicked);
-  lv_obj_align(files_pull_btn, LV_ALIGN_TOP_MID, -78, 232);
-  files_push_btn = make_button(s, "推送到手机", 148, 48, files_push_clicked);
-  lv_obj_align(files_push_btn, LV_ALIGN_TOP_MID, 78, 232);
-  files_cancel_btn = make_button(s, "取消传输", 160, 48, files_cancel_clicked,
-                                 nullptr, &body_font, &files_cancel_lbl);
-  lv_obj_align(files_cancel_btn, LV_ALIGN_TOP_MID, 0, 288);
-  files_back_btn = make_button(s, "返回", 160, 48, files_back_clicked);
-  lv_obj_align(files_back_btn, LV_ALIGN_TOP_MID, 0, 344);
+  files_prog_lbl = make_label(s, "—", FONT_SMALL, COL_MUTED, 300, 140);
+  make_text_box(s, kTextBoxW, 80, 164, &files_status_lbl, FONT_BODY, COL_MUTED,
+                310, "");
+  files_pull_btn = make_button(s, "从手机拉取", 148, kBtnH, files_pull_clicked);
+  lv_obj_align(files_pull_btn, LV_ALIGN_TOP_MID, -78, 252);
+  files_push_btn = make_button(s, "推送到手机", 148, kBtnH, files_push_clicked);
+  lv_obj_align(files_push_btn, LV_ALIGN_TOP_MID, 78, 252);
+  files_cancel_btn = make_button(s, "取消传输", 160, kBtnH, files_cancel_clicked,
+                                 nullptr, FONT_BODY, &files_cancel_lbl);
+  lv_obj_align(files_cancel_btn, LV_ALIGN_TOP_MID, 0, 308);
+  files_back_btn = make_back_button(s, files_back_clicked);
   replace(s);
   files_refresh_tf(true);
   bool mounted = storage_mounted();
@@ -2376,7 +2404,7 @@ static void show_push_list(int id) {
   bool mounted = storage_mounted();
   push_items = storage_list("/sdcard");
   auto *s = make_screen();
-  make_label(s, "选择本地文件", &subtitle_font, 0xffffff, 260, 24);
+  make_header(s, "选择本地文件");
   std::string sub;
   uint32_t sub_col = COL_MUTED;
   if (!mounted) {
@@ -2387,28 +2415,24 @@ static void show_push_list(int id) {
   } else {
     sub = "TF 卡 · 共 " + std::to_string(push_items.size()) + " 个文件";
   }
-  push_sub = make_label(s, sub.c_str(), &small_font, sub_col, 288, 52);
+  push_sub = make_label(s, sub.c_str(), FONT_SMALL, sub_col, 320, 74);
   push_list = lv_obj_create(s);
-  lv_obj_set_size(push_list, 300, 256);
-  lv_obj_align(push_list, LV_ALIGN_TOP_MID, 0, 94);
-  lv_obj_set_style_bg_opa(push_list, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(push_list, 0, 0);
-  lv_obj_set_style_pad_all(push_list, 0, 0);
+  lv_obj_set_size(push_list, kRowW, 246);
+  lv_obj_align(push_list, LV_ALIGN_TOP_MID, 0, 110);
+  style_plain_box(push_list);
   lv_obj_set_scroll_dir(push_list, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(push_list, LV_SCROLLBAR_MODE_OFF);
   lv_obj_add_flag(push_list, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_event_cb(push_list, push_scroll_cb, LV_EVENT_SCROLL, nullptr);
   push_spacer = lv_obj_create(push_list);
   lv_obj_set_size(push_spacer, 1, 0);
-  lv_obj_set_style_bg_opa(push_spacer, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(push_spacer, 0, 0);
-  lv_obj_set_style_pad_all(push_spacer, 0, 0);
+  style_plain_box(push_spacer);
   lv_obj_remove_flag(push_spacer, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_remove_flag(push_spacer, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_set_pos(push_spacer, 0, 0);
   for (int i = 0; i < kPushRowSlots; ++i) {
-    auto *btn = make_button(push_list, "", 300, kPushRowBtnH, push_item_clicked,
-                            nullptr, &small_font, nullptr, true);
+    auto *btn = make_button(push_list, "", kRowW, kPushRowBtnH,
+                            push_item_clicked, nullptr, FONT_SMALL, nullptr,
+                            true);
     lv_obj_set_user_data(btn, reinterpret_cast<void *>(intptr_t(i)));
     lv_obj_set_pos(btn, 0, i * kPushRowH);
     lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
@@ -2416,11 +2440,10 @@ static void show_push_list(int id) {
     push_row_lbls[i] = lv_obj_get_child(btn, 0);
     push_row_idx[i] = -1;
   }
-  push_empty = make_flex_label(push_list, "", &body_font, COL_MUTED, 290);
+  push_empty = make_flex_label(push_list, "", FONT_BODY, COL_MUTED, kLabelW);
   lv_obj_align(push_empty, LV_ALIGN_TOP_MID, 0, 0);
   lv_obj_add_flag(push_empty, LV_OBJ_FLAG_HIDDEN);
-  auto *back = make_button(s, "返回", 150, 48, push_back_clicked);
-  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 406);
+  make_back_button(s, push_back_clicked);
   replace(s);
   int total = int(push_items.size());
   if (push_spacer)
@@ -2498,18 +2521,24 @@ static void update_shell_screen() {
   }
   if (shell_status) {
     std::string s;
-    if (st.busy)
+    uint32_t col = COL_MUTED;
+    if (st.busy) {
       s = "执行中...";
-    else if (st.seq == 0)
+      col = COL_WARN;
+    } else if (st.seq == 0) {
       s = "就绪";
-    else if (st.failed)
+    } else if (st.failed) {
       s = "失败";
-    else
+      col = COL_ERR;
+    } else {
       s = st.exit_known ? ("完成 exit=" + std::to_string(st.exit_code))
                         : "完成（退出码未知）";
+      col = COL_SUCCESS;
+    }
     if (s != shell_status_text) {
       shell_status_text = s;
       lv_label_set_text(shell_status, s.c_str());
+      lv_obj_set_style_text_color(shell_status, lv_color_hex(col), 0);
     }
   }
   if (st.busy != shell_was_busy) {
@@ -2534,45 +2563,38 @@ static void show_shell(int id) {
     return;
   }
   auto *s = make_screen();
-  shell_title = make_label(s, "Shell", &subtitle_font, 0xffffff, 260, 50);
-  shell_dev_lbl = make_label(s, d->name.c_str(), &body_font, COL_MUTED, 280, 78);
+  shell_title = make_header(s, "Shell");
+  shell_dev_lbl = make_label(s, d->name.c_str(), FONT_BODY, COL_MUTED, 280, 74);
   shell_out_cont = lv_obj_create(s);
-  lv_obj_set_size(shell_out_cont, 300, 156);
-  lv_obj_align(shell_out_cont, LV_ALIGN_TOP_MID, 0, 108);
-  lv_obj_set_style_bg_color(shell_out_cont, lv_color_hex(COL_PANEL), 0);
-  lv_obj_set_style_radius(shell_out_cont, 12, 0);
-  lv_obj_set_style_border_width(shell_out_cont, 0, 0);
-  lv_obj_set_style_pad_all(shell_out_cont, 8, 0);
+  lv_obj_set_size(shell_out_cont, kRowW, 156);
+  lv_obj_align(shell_out_cont, LV_ALIGN_TOP_MID, 0, 100);
+  style_card_box(shell_out_cont, COL_PANEL, kRadiusCard);
+  lv_obj_set_style_pad_all(shell_out_cont, kPadMd, 0);
   lv_obj_set_scroll_dir(shell_out_cont, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(shell_out_cont, LV_SCROLLBAR_MODE_OFF);
   shell_out_lbl = lv_label_create(shell_out_cont);
   lv_label_set_long_mode(shell_out_lbl, LV_LABEL_LONG_MODE_WRAP);
   lv_obj_set_width(shell_out_lbl, 280);
-  lv_obj_set_style_text_font(shell_out_lbl, &shell_font, 0);
-  lv_obj_set_style_text_color(shell_out_lbl, lv_color_hex(0xe6edf3), 0);
+  lv_obj_set_style_text_font(shell_out_lbl, FONT_MONO, 0);
+  lv_obj_set_style_text_color(shell_out_lbl, lv_color_hex(COL_TEXT_SOFT), 0);
   lv_obj_set_style_text_line_space(shell_out_lbl, 0, 0);
   lv_obj_align(shell_out_lbl, LV_ALIGN_TOP_LEFT, 0, 0);
   lv_label_set_text(shell_out_lbl, "(无输出)");
   auto *row = lv_obj_create(s);
-  lv_obj_set_size(row, 300, 48);
-  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 270);
-  lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(row, 0, 0);
-  lv_obj_set_style_pad_all(row, 0, 0);
-  lv_obj_set_style_pad_column(row, 6, 0);
+  lv_obj_set_size(row, kRowW, kBtnH);
+  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 262);
+  style_plain_box(row);
+  lv_obj_set_style_pad_column(row, kGapSm, 0);
   lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
   lv_obj_set_scroll_dir(row, LV_DIR_HOR);
-  lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
   for (auto *cmd : kPresets) {
-    auto *b = make_button(row, cmd, 190, 48, preset_clicked,
-                          const_cast<char *>(cmd), &small_font, nullptr, true);
+    auto *b = make_button(row, cmd, 190, kBtnH, preset_clicked,
+                          const_cast<char *>(cmd), FONT_SMALL, nullptr, true);
     if (manager->shell_status().busy)
       lv_obj_add_state(b, LV_STATE_DISABLED);
     preset_btns.push_back(b);
   }
-  shell_status = make_label(s, "就绪", &body_font, COL_MUTED, 240, 322);
-  auto *back = make_button(s, "返回", 170, 48, shell_back_clicked);
-  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 348);
+  shell_status = make_label(s, "就绪", FONT_BODY, COL_MUTED, 240, 314);
+  make_back_button(s, shell_back_clicked);
   shell_log.clear();
   auto st = manager->shell_status();
   shell_last_seq = st.done ? st.seq : (st.seq ? st.seq - 1 : 0);
@@ -2622,7 +2644,7 @@ static bool draw_qr_payload(const std::string &payload) {
   if (pair_qr) {
     lv_canvas_set_buffer(pair_qr, qr_buf, px, px, LV_COLOR_FORMAT_RGB565);
     lv_obj_set_size(pair_qr, px, px);
-    lv_obj_align(pair_qr, LV_ALIGN_TOP_MID, 0, 46);
+    lv_obj_align(pair_qr, LV_ALIGN_TOP_MID, 0, kQrY);
     lv_obj_invalidate(pair_qr);
   }
   return true;
@@ -2653,14 +2675,14 @@ static void update_pair_screen() {
   if (pair_pwd) {
     if (snap.code_mode) {
       std::string p = "配对码: " + snap.password;
-      lv_obj_set_style_text_font(pair_pwd, &subtitle_font, 0);
+      lv_obj_set_style_text_font(pair_pwd, FONT_TITLE, 0);
       lv_label_set_text(pair_pwd, p.c_str());
       lv_obj_align(pair_pwd, LV_ALIGN_TOP_MID, 0, 220);
     } else {
       std::string p = "P: " + snap.password;
-      lv_obj_set_style_text_font(pair_pwd, &body_font, 0);
+      lv_obj_set_style_text_font(pair_pwd, FONT_BODY, 0);
       lv_label_set_text(pair_pwd, p.c_str());
-      lv_obj_align(pair_pwd, LV_ALIGN_TOP_MID, 0, 290);
+      lv_obj_align(pair_pwd, LV_ALIGN_TOP_MID, 0, 268);
     }
   }
   if (pair_status) {
@@ -2701,27 +2723,25 @@ static void show_pair() {
   current_id = -1;
   reset_screen_refs();
   auto *s = make_screen();
-  make_label(s, "无线调试配对", &subtitle_font, 0xffffff, 260, 10);
+  make_header(s, "无线调试配对");
   pair_qr = lv_canvas_create(s);
   lv_obj_set_size(pair_qr, kQrTargetPx, kQrTargetPx);
-  lv_obj_align(pair_qr, LV_ALIGN_TOP_MID, 0, 46);
-  pair_pwd = make_label(s, "P: ------", &body_font, COL_MUTED, 320, 290);
-  make_text_box(s, 330, 62, 312, &pair_status, &small_font, COL_MUTED, 320,
+  lv_obj_align(pair_qr, LV_ALIGN_TOP_MID, 0, kQrY);
+  pair_pwd = make_label(s, "P: ------", FONT_BODY, COL_MUTED, 320, 268);
+  make_text_box(s, 300, 44, 292, &pair_status, FONT_SMALL, COL_MUTED, 290,
                 "等待手机扫码...");
   auto *row = lv_obj_create(s);
-  lv_obj_set_size(row, 260, 48);
-  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 384);
-  lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(row, 0, 0);
-  lv_obj_set_style_pad_all(row, 0, 0);
-  lv_obj_set_style_pad_column(row, 4, 0);
+  lv_obj_set_size(row, 268, kBtnH);
+  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 342);
+  style_plain_box(row);
+  lv_obj_set_style_pad_column(row, kGapMd, 0);
   lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
   lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-  make_button(row, "重新生成", 84, 48, pair_regenerate_clicked, nullptr,
-              &small_font);
-  make_button(row, "输入配对码", 84, 48, pair_code_clicked, nullptr,
-              &small_font);
-  make_button(row, "返回", 84, 48, pair_back_clicked, nullptr, &small_font);
+  make_button(row, "重新生成", 130, kBtnH, pair_regenerate_clicked, nullptr,
+              FONT_SMALL);
+  make_button(row, "输入配对码", 130, kBtnH, pair_code_clicked, nullptr,
+              FONT_SMALL);
+  make_back_button(s, pair_back_clicked);
   replace(s);
   if (pairing) {
     auto snap = pairing->snapshot();
@@ -2738,8 +2758,6 @@ static void task(void *) {
   body_font.fallback = &lv_font_simsun_16_cjk;
   small_font = lv_font_montserrat_14;
   small_font.fallback = &lv_font_simsun_16_cjk;
-  title_font = lv_font_montserrat_26;
-  title_font.fallback = &lv_font_simsun_16_cjk;
   subtitle_font = lv_font_montserrat_20;
   subtitle_font.fallback = &lv_font_simsun_16_cjk;
   shell_font = lv_font_unscii_16;
