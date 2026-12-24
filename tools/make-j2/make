@@ -1,0 +1,3 @@
+#!/bin/sh
+# ESP-IDF's Make generator hardcodes a CPU-based job count; the last -j wins.
+exec /usr/bin/make "$@" -j2

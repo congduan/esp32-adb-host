@@ -1,0 +1,8 @@
+menu "ADB host"
+config ADB_AP_SSID
+ string "SoftAP SSID"
+ default "esp32-adb"
+config ADB_AP_PASSWORD
+ string "SoftAP password (8-63 characters)"
+ default "12345678"
+endmenu

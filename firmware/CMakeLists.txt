@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.16)
+set(IDF_TARGET esp32s3)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(esp32_adb_host)
+# Override ESP-IDF's default C++ dialect for project-owned components.
+foreach(component adb_core adb_usb adb_wifi board ui main)
+    idf_component_get_property(component_lib ${component} COMPONENT_LIB)
+    target_compile_options(${component_lib} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-std=gnu++17>")
+endforeach()
