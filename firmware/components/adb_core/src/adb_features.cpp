@@ -19,19 +19,6 @@
 #include <cctype>
 namespace adb {
 namespace {
-std::vector<std::string> split(const std::string &s, char delim) {
-  std::vector<std::string> out;
-  size_t start = 0;
-  for (;;) {
-    size_t pos = s.find(delim, start);
-    if (pos == std::string::npos) {
-      out.push_back(s.substr(start));
-      return out;
-    }
-    out.push_back(s.substr(start, pos - start));
-    start = pos + 1;
-  }
-}
 std::string trim(const std::string &s) {
   size_t a = 0, b = s.size();
   while (a < b && std::isspace(static_cast<unsigned char>(s[a])))
@@ -42,34 +29,47 @@ std::string trim(const std::string &s) {
 }
 std::vector<std::string> parse_features(const std::string &value) {
   std::vector<std::string> out;
-  for (const auto &raw : split(value, ',')) {
-    std::string token = trim(raw);
-    if (token.empty())
-      continue;
-    if (std::find(out.begin(), out.end(), token) == out.end())
+  size_t start = 0;
+  while (start <= value.size() && out.size() < kMaxFeatures) {
+    size_t pos = value.find(',', start);
+    std::string token = trim(value.substr(
+        start, pos == std::string::npos ? std::string::npos : pos - start));
+    if (!token.empty() &&
+        std::find(out.begin(), out.end(), token) == out.end())
       out.push_back(std::move(token));
+    if (pos == std::string::npos)
+      break;
+    start = pos + 1;
   }
   return out;
 }
 } // namespace
 BannerInfo parse_banner(const std::string &banner) {
   BannerInfo info;
-  auto pieces = split(banner, ':');
-  if (pieces.empty())
+  // Scan at most kMaxBannerLen bytes and slice segments directly: this avoids
+  // unbounded temporary vectors of short strings from internal DRAM.
+  const std::string s = banner.size() > kMaxBannerLen
+                            ? banner.substr(0, kMaxBannerLen)
+                            : banner;
+  const size_t c1 = s.find(':');
+  info.type = s.substr(0, c1);
+  const size_t c2 = s.find(':', c1 == std::string::npos ? c1 : c1 + 1);
+  if (c2 == std::string::npos)
     return info;
-  info.type = pieces[0];
-  // AOSP parses the property list from pieces[2] and replaces (not merges) the
-  // feature set on each valid "features=" property; later properties win.
-  if (pieces.size() <= 2)
-    return info;
-  for (const auto &prop : split(pieces[2], ';')) {
-    if (prop.empty())
-      continue;
-    auto kv = split(prop, '=');
-    if (kv.size() != 2)
-      continue;
-    if (kv[0] == "features")
-      info.features = parse_features(kv[1]);
+  const size_t c3 = s.find(':', c2 + 1);
+  const size_t props_end = c3 == std::string::npos ? s.size() : c3;
+  // The property list is the third colon-delimited field; each valid
+  // "features=" property replaces (not merges) the feature set, later wins.
+  size_t pos = c2 + 1;
+  while (pos < props_end) {
+    size_t semi = s.find(';', pos);
+    if (semi == std::string::npos || semi > props_end)
+      semi = props_end;
+    const size_t eq = s.find('=', pos);
+    if (eq < semi && s.find('=', eq + 1) >= semi &&
+        eq - pos == 8 && s.compare(pos, 8, "features") == 0)
+      info.features = parse_features(s.substr(eq + 1, semi - eq - 1));
+    pos = semi + 1;
   }
   return info;
 }

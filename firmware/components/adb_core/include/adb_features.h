@@ -15,9 +15,14 @@
  * limitations under the License.
  */
 #pragma once
+#include <cstddef>
 #include <string>
 #include <vector>
 namespace adb {
+// Upper bounds for untrusted A_CNXN banners so small internal DRAM cannot be
+// exhausted and feature parsing stays linear in bounded work.
+constexpr size_t kMaxBannerLen = 4096;
+constexpr size_t kMaxFeatures = 64;
 // Feature name advertised by peers that implement the shell v2 protocol
 // (stdout/stderr/exit frames).
 constexpr const char *kFeatureShellV2 = "shell_v2";
@@ -32,8 +37,9 @@ struct BannerInfo {
   std::vector<std::string> features;
 };
 
-// Parses an ADB CNXN banner ("<type>::<key>=<value>;..."). Only the features
-// key is retained; tokens are trimmed, empty tokens dropped and deduplicated.
+// Parses an ADB CNXN banner ("<type>::<key>=<value>;..."). Input is truncated
+// to kMaxBannerLen; only the features key is retained, capped at kMaxFeatures,
+// with tokens trimmed, empty tokens dropped and deduplicated.
 BannerInfo parse_banner(const std::string &banner);
 bool has_feature(const BannerInfo &info, const char *name);
 // Builds the CNXN banner sent by this host from kHostFeatures.

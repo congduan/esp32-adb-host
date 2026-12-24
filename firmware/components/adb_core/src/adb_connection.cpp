@@ -37,6 +37,7 @@ void AdbConnection::transfer(uint8_t *b, size_t n, bool wr) {
   while (n) {
     if (slicing && cancel_requested()) {
       ready = stream = false;
+      device_banner = BannerInfo{};
       awaiting_auth = false;
       auth_slice = false;
       t.close();
@@ -49,6 +50,7 @@ void AdbConnection::transfer(uint8_t *b, size_t n, bool wr) {
                    .count();
       if (d <= 0) {
         ready = stream = false;
+        device_banner = BannerInfo{};
         awaiting_auth = false;
         auth_slice = false;
         t.close();
@@ -69,6 +71,7 @@ void AdbConnection::transfer(uint8_t *b, size_t n, bool wr) {
       continue;
     if (r <= 0 || size_t(r) > n) {
       ready = stream = false;
+      device_banner = BannerInfo{};
       t.close();
       if (slicing && cancel_requested()) {
         awaiting_auth = false;
@@ -129,6 +132,7 @@ void AdbConnection::connect(int ms, int auth_ms) {
     bool &slice;
     bool &ready;
     bool &stream;
+    BannerInfo &banner;
     ITransport &t;
     bool ok = false;
     ~ConnectGuard() {
@@ -137,10 +141,11 @@ void AdbConnection::connect(int ms, int auth_ms) {
         stream = false;
         awaiting = false;
         slice = false;
+        banner = BannerInfo{};
         t.close();
       }
     }
-  } guard{awaiting_auth, auth_slice, ready, stream, t};
+  } guard{awaiting_auth, auth_slice, ready, stream, device_banner, t};
   if (!t.open())
     throw std::runtime_error("ADB open failed");
   std::string banner = host_banner();
@@ -153,6 +158,7 @@ void AdbConnection::connect(int ms, int auth_ms) {
   for (;;) {
     if (awaiting_auth && cancel_requested()) {
       ready = stream = false;
+      device_banner = BannerInfo{};
       awaiting_auth = false;
       auth_slice = false;
       t.close();
@@ -186,7 +192,9 @@ void AdbConnection::connect(int ms, int auth_ms) {
       }
       maxdata = std::min<uint32_t>(p.arg1, 4096);
       auto nul = std::find(p.data.begin(), p.data.end(), 0);
-      device_banner = parse_banner(std::string(p.data.begin(), nul));
+      size_t len = std::min<size_t>(size_t(nul - p.data.begin()), kMaxBannerLen);
+      device_banner =
+          parse_banner(std::string(p.data.begin(), p.data.begin() + len));
       awaiting_auth = false;
       auth_slice = false;
       ready = true;
@@ -214,6 +222,7 @@ void AdbConnection::connect(int ms, int auth_ms) {
       emit(HandshakeEvent::AwaitingAuthorization);
     } else {
       ready = stream = false;
+      device_banner = BannerInfo{};
       awaiting_auth = false;
       auth_slice = false;
       t.close();
