@@ -191,8 +191,12 @@ void AdbConnection::connect(int ms, int auth_ms) {
             "ADB authorization cancelled: 已取消等待授权");
       }
       maxdata = std::min<uint32_t>(p.arg1, 4096);
-      auto nul = std::find(p.data.begin(), p.data.end(), 0);
-      size_t len = std::min<size_t>(size_t(nul - p.data.begin()), kMaxBannerLen);
+      // Only the first kMaxBannerLen bytes can be parsed, so bound the NUL
+      // search too instead of scanning up to MAX_PAYLOAD.
+      auto banner_end = p.data.begin() +
+                        std::min<size_t>(p.data.size(), kMaxBannerLen);
+      auto nul = std::find(p.data.begin(), banner_end, 0);
+      size_t len = size_t(nul - p.data.begin());
       device_banner =
           parse_banner(std::string(p.data.begin(), p.data.begin() + len));
       awaiting_auth = false;

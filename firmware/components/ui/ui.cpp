@@ -107,6 +107,9 @@ static uint32_t pkg_seq = 0;
 static bool pkg_submitted = false;
 static bool pkg_done = false;
 static bool pkg_truncated = false;
+// False on devices without shell_v2, where the exit status is unknown and an
+// empty package list may hide a failed command whose error text was filtered.
+static bool pkg_exit_known = true;
 static std::string pkg_error;
 static std::vector<std::string> pkg_items;
 static int pkg_loaded_id = -1;
@@ -1038,14 +1041,47 @@ static std::string action_unknown_text(const ActionView &av,
   static constexpr size_t kMaxExcerpt = 120;
   std::string text = neutral;
   std::string excerpt;
-  for (unsigned char c : av.text) {
-    if (excerpt.size() >= kMaxExcerpt)
+  // Copy whole UTF-8 code points only: a truncated lead/continuation sequence
+  // would leave invalid bytes for the label renderer.
+  size_t i = 0;
+  while (i < av.text.size()) {
+    const unsigned char c = static_cast<unsigned char>(av.text[i]);
+    size_t n = 0;
+    if (c < 0x80)
+      n = 1;
+    else if (c >= 0xC2 && c <= 0xDF)
+      n = 2;
+    else if (c >= 0xE0 && c <= 0xEF)
+      n = 3;
+    else if (c >= 0xF0 && c <= 0xF4)
+      n = 4;
+    if (n == 0) { // stray continuation byte or invalid lead byte
+      ++i;
+      continue;
+    }
+    if (i + n > av.text.size())
+      break; // truncated tail: stop instead of emitting a partial character
+    bool valid = true;
+    for (size_t k = 1; k < n; ++k) {
+      if ((static_cast<unsigned char>(av.text[i + k]) & 0xC0) != 0x80) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) {
+      ++i;
+      continue;
+    }
+    if (excerpt.size() + n > kMaxExcerpt)
       break;
-    excerpt.push_back(c == '\r' || c == '\n' ? ' ' : static_cast<char>(c));
+    for (size_t k = 0; k < n; ++k) {
+      const unsigned char cc =
+          static_cast<unsigned char>(av.text[i + k]);
+      excerpt.push_back((cc == '\r' || cc == '\n') ? ' '
+                                                   : static_cast<char>(cc));
+    }
+    i += n;
   }
-  while (!excerpt.empty() &&
-         (static_cast<unsigned char>(excerpt.back()) & 0xC0) == 0x80)
-    excerpt.pop_back();
   if (!excerpt.empty())
     text += "：" + excerpt;
   return text;
@@ -1288,6 +1324,7 @@ static void show_packages(int id, bool reuse) {
     pkg_submitted = false;
     pkg_done = false;
     pkg_truncated = false;
+    pkg_exit_known = true;
     pkg_error.clear();
     pkg_items.clear();
     pkg_loaded_id = -1;
@@ -1370,7 +1407,8 @@ static void render_packages() {
         lv_obj_set_style_text_align(pkg_empty, LV_TEXT_ALIGN_LEFT, 0);
       } else {
         lv_obj_set_style_text_color(pkg_empty, lv_color_hex(COL_MUTED), 0);
-        lv_label_set_text(pkg_empty, "(无应用)");
+        lv_label_set_text(pkg_empty, pkg_exit_known ? "(无应用)"
+                                                    : "(无应用，退出码未知)");
         lv_obj_set_style_text_align(pkg_empty, LV_TEXT_ALIGN_CENTER, 0);
       }
       lv_obj_remove_flag(pkg_empty, LV_OBJ_FLAG_HIDDEN);
@@ -1392,6 +1430,8 @@ static void render_packages() {
       text = "共 " + std::to_string(total) + " 个";
       if (pkg_truncated)
         text += "（已截断）";
+      if (!pkg_exit_known)
+        text += "（退出码未知）";
     }
     lv_label_set_text(pkg_count, text.c_str());
     lv_obj_set_style_text_color(pkg_count, lv_color_hex(col), 0);
@@ -1411,6 +1451,7 @@ static void update_packages_screen() {
   if (st.seq != pkg_seq) {
     pkg_submitted = false;
     pkg_done = false;
+    pkg_exit_known = true;
     pkg_error = "结果已被新操作覆盖";
     render_packages();
     return;
@@ -1424,6 +1465,7 @@ static void update_packages_screen() {
   pkg_items = std::move(av.items);
   std::sort(pkg_items.begin(), pkg_items.end());
   pkg_truncated = av.truncated;
+  pkg_exit_known = av.exit_known;
   pkg_error = av.failed ? action_error_text(av) : "";
   if (av.failed && pkg_error.empty())
     pkg_error = "读取失败";
