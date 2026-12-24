@@ -8,6 +8,16 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- M4e review fixes: the Shell status line now uses `COL_WARN` for non-zero exit
+  codes and for the "exit status unknown" case instead of showing green;
+  the pairing QR canvas targets 205 px again (Version 4 payload yields 5 px
+  modules instead of the 164 px / 4 px modules hit at 190 px) with the password
+  label, status box and button row re-spaced; long device names on the Device,
+  Actions and Shell screens and the TF status line on Files truncate with dots
+  instead of wrapping over adjacent controls; `docs/m4e-notes.md` line
+  references, per-screen font tiers and QR pixel arithmetic were corrected and
+  the radial-margin model documented (software/firmware build passed, hardware
+  validation pending).
 - M4d review fixes: `maxdata` resets to 4 KiB on every transfer failure path;
   the receive header check rejects packets over the advertised 64 KiB budget;
   a failed PSRAM scratch allocation drops the sync chunk back to 4 KiB instead
