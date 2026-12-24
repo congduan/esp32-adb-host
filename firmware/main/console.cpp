@@ -3,6 +3,31 @@
 #include "freertos/task.h"
 #include <cstdio>
 #include <sstream>
+static const char *state_name(DeviceState s) {
+  switch (s) {
+  case DeviceState::discovered:
+    return "discovered";
+  case DeviceState::connecting:
+    return "connecting";
+  case DeviceState::authenticating:
+    return "authenticating";
+  case DeviceState::connected:
+    return "connected";
+  case DeviceState::error:
+    return "error";
+  case DeviceState::disconnected:
+    return "disconnected";
+  }
+  return "?";
+}
+static bool any_active(DeviceManager &m) {
+  for (auto &d : m.snapshot())
+    if (d.state == DeviceState::connecting ||
+        d.state == DeviceState::authenticating ||
+        d.state == DeviceState::connected)
+      return true;
+  return false;
+}
 static void task(void *arg) {
   auto &m = *static_cast<DeviceManager *>(arg);
   std::string line;
@@ -25,27 +50,102 @@ static void task(void *arg) {
     std::istringstream in(line);
     std::string cmd;
     in >> cmd;
-    if (cmd == "help")
-      puts("help | list | scan | connect <1..3> | shell <cmd> (MOCK)");
-    else if (cmd == "scan") {
-      m.scan();
-      puts("mock scan complete");
-    } else if (cmd == "list") {
+    if (cmd == "help") {
+      puts("help | devices | scan | wifi <ip> [port] | connect <n> | "
+           "shell <cmd> | disconnect | key info | key regen");
+    } else if (cmd == "devices" || cmd == "list") {
+      auto devices = m.snapshot();
+      if (devices.empty())
+        puts("no devices");
       int i = 1;
-      for (auto &d : m.snapshot())
-        printf("%d %s %s %s state=%d [mock]\n", i++, d.name.c_str(),
-               d.transport.c_str(), d.endpoint.c_str(), int(d.state));
+      for (auto &d : devices)
+        printf("%d [%s] %s %s state=%s%s%s%s\n", i++, d.transport.c_str(),
+               d.name.c_str(), d.endpoint.c_str(), state_name(d.state),
+               d.lost ? " lost" : "", d.reason.empty() ? "" : " reason=",
+               d.reason.c_str());
+    } else if (cmd == "scan") {
+      m.scan();
+      printf("scan complete: %u device(s)\n",
+             unsigned(m.snapshot().size()));
+    } else if (cmd == "wifi") {
+      std::string ip;
+      int port = 5555;
+      in >> ip;
+      if (!(in >> port))
+        port = 5555;
+      if (ip.empty() || port < 1 || port > 65535)
+        puts("usage: wifi <ip> [port]");
+      else if (m.add_wifi(ip, uint16_t(port)))
+        printf("wifi device %s:%d ready\n", ip.c_str(), port);
+      else
+        puts("wifi add rejected (invalid/active)");
     } else if (cmd == "connect") {
       int n = 0;
-      in >> n;
-      puts(m.connect(n - 1) ? "mock connecting" : "invalid index");
-    } else if (cmd == "shell")
-      puts("[mock] shell operation placeholder");
-    else
+      if (!(in >> n)) {
+        puts("usage: connect <n>");
+      } else {
+        auto devices = m.snapshot();
+        if (n < 1 || size_t(n) > devices.size())
+          puts("invalid index");
+        else if (m.connect(devices[n - 1].id))
+          printf("connecting %s %s ...\n", devices[n - 1].name.c_str(),
+                 devices[n - 1].endpoint.c_str());
+        else
+          puts("connect rejected (busy/lost/active)");
+      }
+    } else if (cmd == "shell") {
+      std::string rest;
+      std::getline(in, rest);
+      size_t a = rest.find_first_not_of(' ');
+      rest = a == std::string::npos ? "" : rest.substr(a);
+      if (rest.empty()) {
+        puts("usage: shell <cmd>");
+      } else {
+        uint32_t seq = 0;
+        if (!m.submit_shell(rest, &seq)) {
+          puts("shell rejected (not connected or busy)");
+        } else {
+          ShellView v;
+          if (!m.wait_shell(seq, v, 20000))
+            puts("shell timeout");
+          if (!v.error.empty()) {
+            printf("error: %s\n", v.error.c_str());
+          } else {
+            if (!v.out.empty())
+              fputs(v.out.c_str(), stdout);
+            if (!v.err.empty())
+              printf("stderr: %s\n", v.err.c_str());
+            printf("exit=%d\n", v.exit_code);
+          }
+        }
+      }
+    } else if (cmd == "disconnect") {
+      m.disconnect();
+      for (int i = 0; i < 50 && any_active(m); ++i)
+        vTaskDelay(pdMS_TO_TICKS(20));
+      puts(any_active(m) ? "disconnect requested" : "disconnected");
+    } else if (cmd == "key") {
+      std::string sub;
+      in >> sub;
+      if (sub == "info") {
+        auto k = m.key_info();
+        if (k.ready)
+          printf("key ready fingerprint=%s\n", k.fingerprint.c_str());
+        else
+          puts("key generating...");
+      } else if (sub == "regen") {
+        m.regen_key();
+        puts("key regeneration started (background)");
+      } else {
+        puts("usage: key info | key regen");
+      }
+    } else {
       puts("unknown command; type help");
+    }
+    fflush(stdout);
     line.clear();
   }
 }
 void console_start(DeviceManager &m) {
-  xTaskCreate(task, "console", 4096, &m, 2, nullptr);
+  xTaskCreate(task, "console", 8192, &m, 2, nullptr);
 }

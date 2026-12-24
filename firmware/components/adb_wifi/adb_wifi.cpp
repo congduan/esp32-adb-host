@@ -3,20 +3,45 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "esp_wifi_ap_get_sta_list.h"
 #include "lwip/sockets.h"
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+static const char *TAG = "wifi";
+static esp_netif_t *ap_netif = nullptr;
+static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data) {
+  if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
+    auto *e = static_cast<wifi_event_ap_staconnected_t *>(data);
+    ESP_LOGI(TAG, "station joined %02x:%02x:%02x:%02x:%02x:%02x", e->mac[0],
+             e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5]);
+  } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STADISCONNECTED) {
+    auto *e = static_cast<wifi_event_ap_stadisconnected_t *>(data);
+    ESP_LOGI(TAG, "station left %02x:%02x:%02x:%02x:%02x:%02x", e->mac[0],
+             e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5]);
+  } else if (base == IP_EVENT && id == IP_EVENT_AP_STAIPASSIGNED) {
+    auto *e = static_cast<ip_event_ap_staipassigned_t *>(data);
+    char buf[16];
+    snprintf(buf, sizeof buf, IPSTR, IP2STR(&e->ip));
+    ESP_LOGI(TAG, "lease %02x:%02x:%02x:%02x:%02x:%02x -> %s", e->mac[0],
+             e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5], buf);
+  }
+}
 void wifi_start() {
   esp_err_t rc = esp_netif_init();
   if (rc != ESP_OK) {
-    ESP_LOGE("wifi", "netif: %s", esp_err_to_name(rc));
+    ESP_LOGE(TAG, "netif: %s", esp_err_to_name(rc));
     return;
   }
   rc = esp_event_loop_create_default();
   if (rc != ESP_OK && rc != ESP_ERR_INVALID_STATE)
     return;
-  if (!esp_netif_create_default_wifi_ap())
+  esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, nullptr);
+  esp_event_handler_register(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED, wifi_event,
+                             nullptr);
+  ap_netif = esp_netif_create_default_wifi_ap();
+  if (!ap_netif)
     return;
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   if (esp_wifi_init(&cfg) != ESP_OK)
@@ -30,7 +55,7 @@ void wifi_start() {
   ap.ap.max_connection = 4;
   ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
   if (strlen(CONFIG_ADB_AP_PASSWORD) < 8) {
-    ESP_LOGE("wifi", "AP password must be 8-63 chars");
+    ESP_LOGE(TAG, "AP password must be 8-63 chars");
     return;
   }
   rc = esp_wifi_set_mode(WIFI_MODE_AP);
@@ -38,10 +63,33 @@ void wifi_start() {
     rc = esp_wifi_set_config(WIFI_IF_AP, &ap);
   if (rc == ESP_OK)
     rc = esp_wifi_start();
-  ESP_LOGI("wifi", "SoftAP %s: %s", CONFIG_ADB_AP_SSID, esp_err_to_name(rc));
+  ESP_LOGI(TAG, "SoftAP %s: %s", CONFIG_ADB_AP_SSID, esp_err_to_name(rc));
+}
+std::vector<WifiClient> wifi_scan_clients() {
+  std::vector<WifiClient> out;
+  if (!ap_netif)
+    return out;
+  wifi_sta_list_t sta = {};
+  if (esp_wifi_ap_get_sta_list(&sta) != ESP_OK || sta.num <= 0)
+    return out;
+  wifi_sta_mac_ip_list_t ip_list = {};
+  if (esp_wifi_ap_get_sta_list_with_ip(&sta, &ip_list) != ESP_OK)
+    return out;
+  for (int i = 0; i < ip_list.num; ++i) {
+    if (!ip_list.sta[i].ip.addr)
+      continue;
+    char buf[16];
+    snprintf(buf, sizeof buf, IPSTR, IP2STR(&ip_list.sta[i].ip));
+    WifiClient c;
+    memcpy(c.mac, ip_list.sta[i].mac, 6);
+    c.ip = buf;
+    out.push_back(c);
+  }
+  return out;
 }
 bool TcpTransport::open() {
-  close();
+  if (fd >= 0)
+    return true;
   sockaddr_in addr = {};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
@@ -50,25 +98,27 @@ bool TcpTransport::open() {
   fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0)
     return false;
-  fcntl(fd, F_SETFL, O_NONBLOCK);
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
   int rc = ::connect(fd, (sockaddr *)&addr, sizeof addr);
   if (rc < 0 && errno != EINPROGRESS) {
     close();
     return false;
   }
-  fd_set set;
-  FD_ZERO(&set);
-  FD_SET(fd, &set);
-  timeval tv = {5, 0};
-  if (select(fd + 1, nullptr, &set, nullptr, &tv) <= 0) {
-    close();
-    return false;
-  }
-  int err = 0;
-  socklen_t len = sizeof err;
-  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err) {
-    close();
-    return false;
+  if (rc < 0) {
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    timeval tv = {connect_timeout_ms / 1000, (connect_timeout_ms % 1000) * 1000};
+    if (select(fd + 1, nullptr, &set, nullptr, &tv) <= 0) {
+      close();
+      return false;
+    }
+    int err = 0;
+    socklen_t len = sizeof err;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err) {
+      close();
+      return false;
+    }
   }
   return true;
 }

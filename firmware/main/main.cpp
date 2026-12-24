@@ -4,8 +4,16 @@
 #include "board.h"
 #include "console.h"
 #include "esp_log.h"
+#include "key_store.h"
 #include "nvs_flash.h"
 #include "ui.h"
+static void usb_changed(void *ctx, bool attached) {
+  auto *m = static_cast<DeviceManager *>(ctx);
+  if (attached)
+    m->usb_attached();
+  else
+    m->usb_detached();
+}
 extern "C" void app_main() {
   esp_err_t rc = nvs_flash_init();
   if (rc == ESP_ERR_NVS_NO_FREE_PAGES || rc == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -13,10 +21,13 @@ extern "C" void app_main() {
     rc = nvs_flash_init();
   }
   ESP_LOGI("app", "NVS: %s", esp_err_to_name(rc));
+  static KeyStore keys;
+  keys.start();
   static DeviceManager manager;
+  manager.start(&keys);
   console_start(manager);
   wifi_start();
-  usb_start();
+  usb_start(usb_changed, &manager);
   static board_display_t display;
   rc = board_init(&display);
   if (rc == ESP_OK)
