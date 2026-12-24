@@ -1,0 +1,21 @@
+# ESP-IDF build artifacts
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+*.bin
+*.elf
+*.map
+*.o
+*.a
+
+# Host tests
+host_tests/build/
+
+# AOSP reference checkout (fetched by tools/fetch-aosp-ref.sh)
+reference/aosp-adb/
+
+# misc
+.DS_Store
+*.log
+build/
