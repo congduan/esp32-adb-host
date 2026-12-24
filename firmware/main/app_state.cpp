@@ -45,7 +45,7 @@ void DeviceManager::start(KeyStore *k) {
   keys = k;
   scan();
   if (!worker_task)
-    xTaskCreate(worker_entry, "adb-mgr", 12288, this, 2, &worker_task);
+    xTaskCreate(worker_entry, "adb-mgr", 16384, this, 2, &worker_task);
 }
 void DeviceManager::enqueue(WorkItem item) {
   std::lock_guard<std::mutex> g(work_lock);
@@ -79,7 +79,7 @@ bool DeviceManager::add_wifi(const std::string &ip, uint16_t port) {
     return false;
   std::lock_guard<std::mutex> g(lock);
   auto it = std::find_if(devices.begin(), devices.end(), [&](const Device &d) {
-    return !d.usb && d.ip == ip;
+    return !d.usb && !d.tls && d.ip == ip;
   });
   if (it != devices.end()) {
     if (is_active(*it))
@@ -120,7 +120,7 @@ bool DeviceManager::add_wifi_tls(const std::string &instance,
     return false;
   std::lock_guard<std::mutex> g(lock);
   auto it = std::find_if(devices.begin(), devices.end(), [&](const Device &d) {
-    return d.kind == "wifi_tls" && d.name == instance;
+    return d.kind == "wifi_tls" && d.service_instance == instance;
   });
   if (it != devices.end()) {
     if (is_active(*it))
@@ -143,6 +143,7 @@ bool DeviceManager::add_wifi_tls(const std::string &instance,
   Device d;
   d.id = next_id++;
   d.name = instance;
+  d.service_instance = instance;
   d.transport = "Wi-Fi TLS";
   d.kind = "wifi_tls";
   d.tls = true;
@@ -178,7 +179,7 @@ void DeviceManager::scan() {
   };
   for (const auto &c : clients) {
     auto it = std::find_if(devices.begin(), devices.end(), [&](const Device &d) {
-      return !d.usb && d.ip == c.ip;
+      return !d.usb && !d.tls && d.ip == c.ip;
     });
     if (it != devices.end()) {
       if (it->lost) {
@@ -512,14 +513,14 @@ void DeviceManager::do_connect(int id) {
       if (!keys->identity(cert, pem)) throw std::runtime_error("密钥未就绪");
       c = std::make_shared<adb::Crypto>();
       c->import_pem(pem);
-      tr = std::make_unique<TlsTransport>(dev.ip, dev.port, cert, pem);
+      tr = std::make_unique<TlsTransport>(dev.ip, dev.port, cert, pem, 5000, 10000, true);
     } catch (const std::exception &e) { fail_device(id, e.what()); return; }
   } else {
     tr = std::make_unique<TcpTransport>(dev.ip, dev.port, 5000);
   }
   if (!tr->open()) {
     tr->close();
-    fail_device(id, dev.tls ? "TLS 握手失败: " + static_cast<TlsTransport *>(tr.get())->error() : dev.usb ? "USB 打开失败" : "TCP 连接失败/超时");
+    fail_device(id, dev.tls ? "TLS TCP 连接失败: " + static_cast<TlsTransport *>(tr.get())->error() : dev.usb ? "USB 打开失败" : "TCP 连接失败/超时");
     return;
   }
   auto connection = std::make_unique<adb::AdbConnection>(*tr, *c);

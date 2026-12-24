@@ -78,8 +78,26 @@ void AdbConnection::connect(int ms) {
   b.push_back(0);
   send({A_CNXN, VERSION, 4096, b});
   bool signed_once = false;
+  bool tls = false;
   for (;;) {
     auto p = receive();
+    if (p.command == A_STLS) {
+      if (tls || p.arg0 != kStlsVersion || p.arg1 || !p.data.empty()) {
+        t.close();
+        throw std::runtime_error("ADB invalid/repeated STLS");
+      }
+      send({A_STLS, kStlsVersion, 0, {}});
+      if (!t.upgrade_tls(remaining())) {
+        t.close();
+        throw std::runtime_error("ADB STARTTLS upgrade failed");
+      }
+      tls = true;
+      continue;
+    }
+    if (tls && p.command == A_AUTH) {
+      t.close();
+      throw std::runtime_error("ADB protocol error: AUTH after STARTTLS");
+    }
     if (p.command == A_CNXN) {
       if (!p.arg1)
         throw std::runtime_error("invalid maxdata");

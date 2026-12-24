@@ -6,6 +6,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Wireless ADB connection now negotiates STLS over plaintext TCP before TLS 1.3.
+- Stable mDNS service identity, separate plaintext/TLS device entries, and one-shot auto-connect.
+- PSRAM TLS allocation, reduced PEM stack usage, and key regeneration/session cancellation races.
+
 ### Added
 
 - TLS 1.3 transport, client certificate generation and end-to-end wireless

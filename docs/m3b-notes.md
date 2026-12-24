@@ -15,7 +15,7 @@
 
 ## 源码核对差异
 
-简报步骤建议调用方拼接 password+exporter，但现有 `PairingConnection` 已在内部拼接；因此只传原始会话密码与独立 64 字节 exporter，避免重复追加。配对端口本身也是 TLS，`TlsTransport` 内部拥有 `TcpTransport`，不需要额外再建立一条 TCP 连接。
+ `PairingConnection` 已在内部拼接；因此只传原始会话密码与独立 64 字节 exporter，避免重复追加。配对端口本身也是 TLS，`TlsTransport` 内部拥有 `TcpTransport`，不需要额外再建立一条 TCP 连接。
 
 参考 pairing_connection 的 SetupTlsConnection 和 transport.cpp 的 ADB_HOST TLS 流程允许任意对端证书，本实现使用 VERIFY_NONE。旧 m3a-notes 对未来连接阶段按 GUID/证书校验的描述不是本轮实际行为；GUID 用于服务匹配，不能视作服务端证书身份验证。
 
@@ -25,13 +25,13 @@
 - KeyStore 在后台生成/缓存证书，通过锁保护的 identity() 同时取得匹配的 cert/key。regenerate 强制生成新密钥并覆盖持久化值，不再重新加载旧值。
 - PairingManager 独立 16KiB 工作任务等待密钥、握手、exporter、运行现有 PairingConnection，要求 peer type=1 且 GUID 非空。状态含 Pairing/Paired，UI 和 pairstatus 展示 GUID/错误。新会话使旧结果失效；已有网络操作仍会在超时前完成退出。
 - mDNS 轮询保持独立，成功后按实例名中的 GUID 尝试一次自动连接；也可以手动点选 TLS 设备。GUID 当前仅保留在 RAM，不写 known-hosts NVS。
-- DeviceManager 对 wifi_tls 使用客户端证书 TLS，再复用 CNXN/AUTH、getprop 与 shell 路径。TLS 握手错误带 mbedTLS 文本。客户端证书被拒绝可能延迟至首次读，只有 ADB 握手通过才进入 connected。USB/明文入口保持原有路径。
+- DeviceManager 对 wifi_tls 先发明文 CNXN，收到 STLS（版本 0x01000000）后回 STLS（arg1=0、空载荷），在同一 TCP socket 升级 TLS 1.3，随后只等待设备主动发送加密 CNXN，不重发 CNXN；升级后 AUTH 为协议错误。依据 reference/aosp-adb/adb.cpp:318-325,448-462、transport.cpp:513-555、daemon/adb_wifi.cpp:215-221。配对端口仍建连即 TLS。之后复用 getprop 与 shell 路径。TLS 握手错误带 mbedTLS 文本。客户端证书被拒绝可能延迟至首次读，只有 ADB 握手通过才进入 connected。USB/明文入口保持原有路径。
 
 ## 验证与限制
 
 host_tests 四组通过；crypto_tests 增加证书 PEM 回读、subject/issuer CN、2048 位公钥、用证书公钥验证原私钥签名及 CA/version 检查。既有配对协议测试保持通过。主机 mbedTLS 2.28 无法覆盖 TLS 1.3，主机测试不代表手机端互通。
 
-固件 `idf.py build && idf.py size` 通过：bin `0x1cd640`（1,889,856 B），4MiB 分区余 55%；Flash Code 1,271,258 B，Flash Data 485,396 B，DIRAM 208,495/341,760 B（61.01%），IRAM 16,384/16,384 B。仅有既有 SimSun 字体弃用警告。完整命令与日志位置见本轮报告。仅更新本地 sdkconfig 一次，没有 fullclean，只有既有 build 目录；构建使用 make-j2 包装，同一时间只运行一个编译。
+固件 `idf.py build && idf.py size` 通过：bin `0x1cd640`（1,889,856 B），4MiB 分区余 55%；Flash Code 1,271,258 B，Flash Data 485,396 B，DIRAM 208,495/341,760 B（61.01%），IRAM 16,384/16,384 B。仅有既有 SimSun 字体弃用警告。仅更新本地 sdkconfig 一次，没有 fullclean，只有既有 build 目录；构建使用 make-j2 包装，同一时间只运行一个编译。
 
 ## 真机验证与 M4 建议
 
@@ -40,3 +40,11 @@ host_tests 四组通过；crypto_tests 增加证书 PEM 回读、subject/issuer 
 3. key regen 后旧信任应失效，重新配对后恢复；测任务栈高水位、堆峰值、长时间重连泄漏。
 4. 回归明文 Wi-Fi 和外部 VBUS 供电的 USB AUTH/shell。
 5. M4 优先补六位码模式的目标选择（当前选择第一个 adb-* 服务）、mDNS 过期回收、known-hosts/密钥重生成的会话管理、取消中的即时断开和 UI 错误换行，再接快捷动作与 sync。
+
+## M3b 修复轮
+
+连接测试覆盖 STARTTLS 成功、升级失败、升级后 AUTH、错误版本和重复 STLS，验证只发送一次 CNXN。mDNS 实例身份独立于显示名，明文与 TLS 设备隔离；自动连接每会话只尝试一次。密钥重新生成会清除缓存并阻止旧结果发布，等待密钥期间每秒检查会话取消。
+
+mbedTLS 使用外部 PSRAM，SPIRAM_MALLOC_ALWAYSINTERNAL=4096，adb-mgr 栈增至 16KiB，PEM 临时缓冲改堆分配。配对状态行与按钮行间距增至 40px，长错误换行仍待真机检查。
+
+修复后单次固件 build 与 size 通过：bin 1,891,632 B（较基线 +1,776），Flash Code 1,272,682 B（+1,424），Flash Data 485,744 B（+348），DIRAM 208,495 B、IRAM 16,384 B 均不变。生成配置确认外部分配为 1。主机四组测试全部通过；仅有既有字体弃用警告。

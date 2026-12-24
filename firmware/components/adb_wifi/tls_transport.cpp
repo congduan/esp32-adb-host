@@ -14,7 +14,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Reference: packages/modules/adb/tls/tls_connection.cpp.
 #include "tls_transport.h"
 
 #include <mbedtls/ctr_drbg.h>
@@ -29,6 +28,7 @@ struct TlsTransport::Impl {
   std::string cert_pem, key_pem, error;
   int handshake_ms;
   bool ready = false;
+  bool defer_tls = false;
   mbedtls_ssl_context ssl;
   mbedtls_ssl_config conf;
   mbedtls_x509_crt cert;
@@ -85,13 +85,13 @@ struct TlsTransport::Impl {
   }
 };
 TlsTransport::TlsTransport(std::string h, uint16_t port, std::string c, std::string k, int cm,
-                           int hm)
-    : p(new Impl(h, port, c, k, cm, hm)) {}
+                           int hm, bool defer_tls)
+    : p(new Impl(h, port, c, k, cm, hm)) { p->defer_tls = defer_tls; }
 TlsTransport::~TlsTransport() {
   close();
 }
 bool TlsTransport::open() {
-  if (p->ready)
+  if (is_connected())
     return true;
   close();
   p->error.clear();
@@ -101,6 +101,15 @@ bool TlsTransport::open() {
     p->error = "TCP connect failed/timeout";
     return false;
   }
+  return p->defer_tls || upgrade_tls(p->handshake_ms);
+}
+bool TlsTransport::upgrade_tls(int timeout_ms) {
+  if (p->ready) return true;
+  if (!p->tcp.is_connected()) {
+    p->error = "TLS upgrade requires connected TCP";
+    return false;
+  }
+  p->start(timeout_ms);
   bool ok =
       p->check(mbedtls_ctr_drbg_seed(&p->rng, mbedtls_entropy_func, &p->entropy, nullptr, 0)) &&
       p->check(mbedtls_x509_crt_parse(&p->cert, (const unsigned char*)p->cert_pem.c_str(),
@@ -121,9 +130,9 @@ bool TlsTransport::open() {
   }
   if (ok) {
     mbedtls_ssl_set_bio(&p->ssl, p.get(), Impl::send, Impl::recv, nullptr);
-    p->start(p->handshake_ms);
-    ok = p->check(p->run([&] { return mbedtls_ssl_handshake(&p->ssl); }));
-    if (!ok && !p->remaining())
+    int r = p->run([&] { return mbedtls_ssl_handshake(&p->ssl); });
+    ok = p->check(r);
+    if ((r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) && !p->remaining())
       p->error = "TLS handshake timeout";
   }
   if (!ok) {
@@ -150,7 +159,7 @@ void TlsTransport::close() {
   mbedtls_pk_init(&p->key);
 }
 bool TlsTransport::is_connected() const {
-  return p->ready && p->tcp.is_connected();
+  return (p->ready || p->defer_tls) && p->tcp.is_connected();
 }
 std::string TlsTransport::error() const {
   return p->error;
@@ -160,6 +169,8 @@ bool TlsTransport::export_keying_material(uint8_t out[64]) {
                                                                  nullptr, 0, 0));
 }
 int TlsTransport::read(uint8_t* b, size_t n, int ms) {
+  if (!n) return 0;
+  if (!p->ready && p->defer_tls) return p->tcp.read(b, n, ms);
   if (!is_connected())
     return -1;
   p->start(ms);
@@ -167,13 +178,16 @@ int TlsTransport::read(uint8_t* b, size_t n, int ms) {
   if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
     return 0;
   if (r <= 0) {
-    p->check(r);
+    if (r == 0) p->error = "TLS peer closed";
+    else p->check(r);
     close();
     return -1;
   }
   return r;
 }
 int TlsTransport::write(const uint8_t* b, size_t n, int ms) {
+  if (!n) return 0;
+  if (!p->ready && p->defer_tls) return p->tcp.write(b, n, ms);
   if (!is_connected())
     return -1;
   p->start(ms);
@@ -183,7 +197,8 @@ int TlsTransport::write(const uint8_t* b, size_t n, int ms) {
     return 0;
   }
   if (r <= 0) {
-    p->check(r);
+    if (r == 0) p->error = "TLS peer closed";
+    else p->check(r);
     close();
     return -1;
   }

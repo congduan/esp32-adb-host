@@ -4,6 +4,10 @@
 #include <mbedtls/x509_crt.h>
 
 #include <cstring>
+#include <algorithm>
+#ifndef MBEDTLS_PRIVATE
+#define MBEDTLS_PRIVATE(member) member
+#endif
 #include <iostream>
 #include <stdexcept>
 
@@ -39,6 +43,19 @@ int main() {
   check(!test_rsa_pkcs1_verify(mbedtls_pk_rsa(crt.pk), MBEDTLS_MD_SHA1, token.data(), 20,
                                sig.data()));
   check(crt.ca_istrue && crt.version == 3);
+  check(std::string(dn).find("C=US") != std::string::npos);
+  check(std::string(dn).find("O=Android") != std::string::npos);
+  check(crt.serial.len == 1 && crt.serial.p[0] == 1);
+  check(crt.MBEDTLS_PRIVATE(sig_md) == MBEDTLS_MD_SHA256);
+  check(crt.MBEDTLS_PRIVATE(key_usage) == (MBEDTLS_X509_KU_DIGITAL_SIGNATURE |
+                          MBEDTLS_X509_KU_KEY_CERT_SIGN | MBEDTLS_X509_KU_CRL_SIGN));
+  // Locate the SKI extension OID in the parsed extensions (also supported by 2.x).
+  const unsigned char ski_oid[] = {0x06, 0x03, 0x55, 0x1d, 0x0e};
+  check(std::search(crt.v3_ext.p, crt.v3_ext.p + crt.v3_ext.len,
+                    ski_oid, ski_oid + sizeof ski_oid) != crt.v3_ext.p + crt.v3_ext.len);
+  uint32_t flags = 0;
+  check(!mbedtls_x509_crt_verify(&crt, &crt, nullptr, nullptr, &flags, nullptr, nullptr));
+  check(flags == 0);
   mbedtls_x509_crt_free(&crt);
   auto* r = mbedtls_pk_rsa(pk);
   check(!test_rsa_pkcs1_verify(r, MBEDTLS_MD_SHA1, token.data(), 20, sig.data()));

@@ -152,9 +152,9 @@ void PairingManager::task_loop() {
       }
       if (!guid.empty() && auto_session != id) {
         for (const auto& d : mgr_->snapshot()) {
-          if (d.tls && d.name.find(guid) != std::string::npos) {
-            if (mgr_->connect(d.id))
-              auto_session = id;
+          if (d.tls && d.service_instance.find(guid) != std::string::npos) {
+            auto_session = id;
+            mgr_->connect(d.id);
             break;
           }
         }
@@ -190,7 +190,15 @@ void PairingManager::worker_loop() {
     std::string guid, error;
     try {
       std::string cert, pem;
-      for (int i = 0; i < 200 && !keys_->identity(cert, pem); ++i) vTaskDelay(pdMS_TO_TICKS(100));
+      if (!keys_) throw std::runtime_error("密钥服务不可用");
+      for (int i = 0; i < 20; ++i) {
+        {
+          std::lock_guard<std::mutex> g(lock_);
+          if (session_id_ != id) throw std::runtime_error("配对会话已取消");
+        }
+        if (keys_->identity(cert, pem)) break;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+      }
       if (pem.empty())
         throw std::runtime_error("密钥未就绪");
       // Clone the immutable identity so signing RNG/key state is worker-local.

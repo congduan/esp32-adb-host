@@ -25,6 +25,17 @@ class FakeTransport : public ITransport {
     output.insert(output.end(), b.begin(), b.end());
   }
   void packet(Packet p) {
+    if (tls_mode) {
+      ++sent;
+      if (sent == 1) {
+        check(p.command == A_CNXN);
+        queue({A_STLS, tls_mode == 4 ? 0u : kStlsVersion, 0, {}});
+      } else {
+        check(sent == 2 && p.command == A_STLS && p.arg0 == kStlsVersion &&
+              p.arg1 == 0 && p.data.empty() && upgrades == 0);
+      }
+      return;
+    }
     if (step == 0) {
       check(p.command == A_CNXN);
       queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 42)});
@@ -98,6 +109,16 @@ class FakeTransport : public ITransport {
   }
 
 public:
+  int tls_mode = 0, sent = 0, upgrades = 0;
+  bool upgrade_tls(int ms) override {
+    check(ms > 0 && sent == 2);
+    ++upgrades;
+    if (tls_mode == 2) return false;
+    if (tls_mode == 3) queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 42)});
+    else if (tls_mode == 5) queue({A_STLS, kStlsVersion, 0, {}});
+    else queue({A_CNXN, VERSION, 4096, {}});
+    return true;
+  }
   size_t uploaded = 0, write_packets = 0;
   FakeTransport(Crypto &k, bool f, bool u = false, bool df = false)
       : key(k), fallback(f), upload(u), double_fallback(df) {}
@@ -145,6 +166,19 @@ void on_event(void *, HandshakeEvent ev) { seen.push_back(ev); }
 int main() {
   Crypto key;
   key.generate_rsa2048();
+  for (int mode = 1; mode <= 5; ++mode) {
+    FakeTransport t(key, false);
+    t.tls_mode = mode;
+    AdbConnection c(t, key);
+    std::string error;
+    try { c.connect(); } catch (const std::runtime_error& e) { error = e.what(); }
+    check(c.is_ready() == (mode == 1));
+    check(t.sent == (mode == 4 ? 1 : 2));
+    check(t.upgrades == (mode == 4 ? 0 : 1));
+    if (mode != 1) check(!error.empty() && !t.is_connected());
+    if (mode == 2) check(error.find("upgrade failed") != std::string::npos);
+    if (mode == 3) check(error.find("protocol error") != std::string::npos);
+  }
   for (bool f : {false, true}) {
     FakeTransport t(key, f);
     AdbConnection c(t, key);

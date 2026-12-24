@@ -8,9 +8,10 @@ class TlsTransport : public adb::ITransport {
 
  public:
   TlsTransport(std::string host, uint16_t port, std::string cert, std::string key,
-               int connect_ms = 5000, int handshake_ms = 10000);
+               int connect_ms = 5000, int handshake_ms = 10000, bool defer_tls = false);
   ~TlsTransport();
   bool open() override;
+  bool upgrade_tls(int timeout_ms) override;
   void close() override;
   int read(uint8_t*, size_t, int) override;
   int write(const uint8_t*, size_t, int) override;

@@ -23,7 +23,8 @@ namespace adb {
 constexpr uint32_t A_SYNC = 0x434e5953, A_CNXN = 0x4e584e43,
                    A_OPEN = 0x4e45504f, A_OKAY = 0x59414b4f,
                    A_CLSE = 0x45534c43, A_WRTE = 0x45545257,
-                   A_AUTH = 0x48545541;
+                   A_AUTH = 0x48545541, A_STLS = 0x534C5453;
+constexpr uint32_t kStlsVersion = 0x01000000;
 constexpr uint32_t AUTH_TOKEN = 1, AUTH_SIGNATURE = 2, AUTH_RSAPUBLICKEY = 3,
                    VERSION = 0x01000001;
 constexpr size_t MAX_PAYLOAD = 1024 * 1024;

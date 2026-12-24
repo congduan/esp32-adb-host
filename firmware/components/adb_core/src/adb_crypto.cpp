@@ -74,9 +74,9 @@ void Crypto::import_pem(const std::string& s) {
   ok(mbedtls_rsa_check_privkey(mbedtls_pk_rsa(p->key)));
 }
 std::string Crypto::export_pem() const {
-  unsigned char b[4096];
-  ok(mbedtls_pk_write_key_pem(&p->key, b, sizeof b));
-  return (char*)b;
+  std::vector<unsigned char> b(4096);
+  ok(mbedtls_pk_write_key_pem(&p->key, b.data(), b.size()));
+  return (char*)b.data();
 }
 Bytes Crypto::adb_sign_token(const Bytes& t) {
   if (t.size() != 20 || mbedtls_pk_get_bitlen(&p->key) != 2048)
@@ -146,11 +146,11 @@ std::string Crypto::cert_pem() const {
     }
   } w;
   mbedtls_x509write_crt_set_version(&w.crt, MBEDTLS_X509_CRT_VERSION_3);
-  ok(mbedtls_mpi_lset(&w.serial, 1));
 #if MBEDTLS_VERSION_MAJOR >= 3
   unsigned char serial = 1;
   ok(mbedtls_x509write_crt_set_serial_raw(&w.crt, &serial, 1));
 #else
+  ok(mbedtls_mpi_lset(&w.serial, 1));
   ok(mbedtls_x509write_crt_set_serial(&w.crt, &w.serial));
 #endif
   mbedtls_x509write_crt_set_md_alg(&w.crt, MBEDTLS_MD_SHA256);
@@ -164,8 +164,8 @@ std::string Crypto::cert_pem() const {
                                                      MBEDTLS_X509_KU_CRL_SIGN |
                                                      MBEDTLS_X509_KU_DIGITAL_SIGNATURE));
   ok(mbedtls_x509write_crt_set_subject_key_identifier(&w.crt));
-  unsigned char pem[4096];
-  ok(mbedtls_x509write_crt_pem(&w.crt, pem, sizeof pem, mbedtls_ctr_drbg_random, &p->rng));
-  return reinterpret_cast<char*>(pem);
+  std::vector<unsigned char> pem(4096);
+  ok(mbedtls_x509write_crt_pem(&w.crt, pem.data(), pem.size(), mbedtls_ctr_drbg_random, &p->rng));
+  return reinterpret_cast<char*>(pem.data());
 }
 }  // namespace adb

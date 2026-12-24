@@ -808,7 +808,7 @@ static void show_pair() {
   pair_status = make_label(s, "等待手机扫码...", &small_font, COL_MUTED, 340, 364);
   auto *row = lv_obj_create(s);
   lv_obj_set_size(row, 286, 48);
-  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 386);
+  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 404);
   lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(row, 0, 0);
   lv_obj_set_style_pad_all(row, 0, 0);

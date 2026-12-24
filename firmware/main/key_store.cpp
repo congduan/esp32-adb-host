@@ -50,9 +50,11 @@ void KeyStore::regenerate() {
     std::lock_guard<std::mutex> g(lock);
     key.reset();
     fingerprint_.clear();
+    cert_.clear();
+    pem_.clear();
     ready_ = false;
+    regen_ = true;
   }
-  regen_ = true;
   if (task_)
     xTaskNotifyGive(task_);
 }
@@ -112,6 +114,7 @@ void KeyStore::load_or_generate(bool force) {
   }
   {
     std::lock_guard<std::mutex> g(lock);
+    if (regen_) return;
     key = std::move(loaded);
     fingerprint_ = fp;
     cert_ = cert;
@@ -128,6 +131,8 @@ void KeyStore::run() {
         std::lock_guard<std::mutex> g(lock);
         key.reset();
         fingerprint_.clear();
+        cert_.clear();
+        pem_.clear();
         ready_ = false;
       }
       ESP_LOGI(TAG, "regenerating RSA-2048 key");

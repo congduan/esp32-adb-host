@@ -24,6 +24,7 @@ enum class DeviceState {
 struct Device {
   int id = 0;
   std::string name;
+  std::string service_instance;
   std::string transport; // "Wi-Fi", "Wi-Fi TLS" or "USB"
   std::string kind = "wifi"; // "wifi", "wifi_tls" or "usb"
   std::string endpoint;

@@ -22,6 +22,7 @@ class ITransport {
 public:
   virtual ~ITransport() = default;
   virtual bool open() = 0;
+  virtual bool upgrade_tls(int timeout_ms) { (void)timeout_ms; return false; }
   virtual void close() = 0;
   virtual int read(uint8_t *, size_t, int) = 0;
   virtual int write(const uint8_t *, size_t, int) = 0;
