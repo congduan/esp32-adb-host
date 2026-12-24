@@ -8,6 +8,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- M4c second review fixes: the plain-shell output excerpt is now copied by
+  whole UTF-8 code points (no cut characters or dangling lead bytes); the
+  packages page marks an empty list as "exit status unknown" when the device
+  has no `shell_v2` instead of silently showing "0 apps"; banner NUL search is
+  bounded to `kMaxBannerLen`; regression tests now actually hit the residual
+  half-frame, NUL-terminated banner and overlong-banner truncation branches
+  (software/firmware build passed, hardware validation pending).
 - M4c review fixes: transport errors, timeouts and disconnects no longer claim
   that the device lacks `shell_v2`; `A_CNXN` banner parsing now enforces
   length (`kMaxBannerLen = 4096`) and feature-count (`kMaxFeatures = 64`)

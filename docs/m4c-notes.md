@@ -53,7 +53,7 @@
 |---|---|---|
 | banner 解析 | `adb.cpp:351-405`：按 `:` 切分取 `pieces[2]` 作为属性段；按 `;` 切分并跳过空段；每段按 `=` 切分且**必须恰好 2 段**，否则整段忽略；`key == "features"` 时调用 `SetFeatures(value)` | 一致 |
 | 多段 `features=` | `adb.cpp:379-381` + `transport.cpp:1268-1271`：`SetFeatures` 直接覆盖，**后段覆盖前段，不合并**；无 `features=` 键或空 banner 时特性集为空 | 一致（表驱动用例断言 `features=shell_v2;features=cmd;` → 仅 `cmd`） |
-| 尾随 `;` / 空段 | `adb.cpp:365-366`：空属性段跳过 | 一致 |
+| 尾随 `;` / 空段 | `adb.cpp:366-367`：`prop.empty()` 时空属性段跳过 | 一致 |
 | 值里含 `=` | `adb.cpp:368-369`：`Split(prop, "=").size() != 2` 时 `continue`，**整段被忽略**（例如 `ro.product.name=a=b;` 不设置 product；同一 banner 中另一段 `features=shell_v2;` 仍生效） | 一致 |
 | 属性段含 `:` | `adb.cpp:356,363`：只取 `pieces[2]`，其后 `:` 之后的内容被截断 | 一致（记录为行为边界） |
 | `features` token 切分 | `transport.cpp:1247-1253`：`StringToFeatureSet` 直接 `Split(value, ",")`，**不 trim、不去空、不去重** | 与简报要求一致做 trim/去空/去重；对合法 AOSP banner 是向下兼容的超集，差异见下节 |
@@ -76,7 +76,7 @@
 - `shell_v2`：本固件实现完整的 v2 帧解析（`id=1` stdout、`id=2` stderr、`id=3` 1 字节 exit）、输出上限、截断检测，并在 `read_stream` 收到 `A_CLSE` 时回 `A_CLSE` 关闭流，与 `AOSP` 的 `ShellProtocol` 帧格式一致，故保留广告。
 - 不广告 `cmd`、`stat_v2`、`ls_v2`、`fixed_push_mkdir`、`sendrecv_v2`、`abb` 等：本固件未实现这些服务或协议扩展；sync 仍为 v1，push 目录依赖设备端自动创建。
 - 若未来本端 v2 路径收敛（例如 close 时序/交互输入不完整），应同步从 `kHostFeatures` 移除并让 `run_shell` 门控，但本轮核对后无需回退。
-- **尾分号的事实与理由**：参考源码 `adb.cpp:294-316` 用 `Join(connection_properties, ';')`，实际**不带**尾分号；本实现 `host_banner()` 返回 `host::features=shell_v2;` 带尾分号，是因为 `adb_connection.cpp:148` 在 banner 后追加 `\0`，而 `adb.cpp:409-412` 把整个 payload（含 `\0`）交给 `parse_banner`。若无尾分号，最后一个属性段会是 `features=shell_v2\0`，使 `\0` 污染最后一个 feature token；有尾分号时 `\0` 被切成独立的下一属性段，被 `adb.cpp:365-366` 的空段跳过，解析结果仍为 `{"shell_v2"}`。
+- **尾分号的事实与理由**：参考源码 `adb.cpp:294-316` 用 `Join(connection_properties, ';')`，实际**不带**尾分号（AOSP 自己也不追加 `\0`，`adb.cpp:409-412` 按 payload 长度构造 `std::string`）；本实现 `host_banner()` 返回 `host::features=shell_v2;` 带尾分号，是因为 `adb_connection.cpp:153` 在 banner 后追加 `\0`。若无尾分号，最后一个属性段会是 `features=shell_v2\0`，使 `\0` 污染最后一个 feature token；有尾分号时 `\0` 被切成独立的下一属性段（长度为 1，**非空**，所以不是被 `prop.empty()` 跳过），而是被 `adb.cpp:368-369` 的 `key_value.size() != 2`（`"\0"` 无 `=`）跳过，解析结果仍为 `{"shell_v2"}`。
 
 ## 与简报的冲突与取舍
 
@@ -111,6 +111,17 @@ Total Test time (real) =   1.62 sec
 ```
 
 - 固件构建（含本轮审查修复）：`BUILD_EXIT=0`；`esp32_adb_host.bin` `0x1f00a0`（2,031,776 B，分区余 52%）；Flash Code 1,385,386 B，Flash Data 512,912 B，DIRAM 210,199 / 341,760 B（61.5%），IRAM 16,384 / 16,384 B（100%）。构建无新增警告；未 fullclean，同一时间仅一个编译进程。
+
+## 第二轮只读审查修复（2026-12-25）
+
+第二轮异引擎只读审查（针对修复轮 `854f3b0..700fb82`）提出 1 个 P1 与 2 个 P2，均已处理：
+
+1. **P1 `action_unknown_text()` UTF-8 截断**（`ui.cpp`）：原实现无条件弹出尾部续字节，会截毁完整多字节字符并留下悬空 UTF-8 首字节。改为按 UTF-8 码点前向拷贝（ASCII=1 / 2–4 字节按首字节判定，校验续字节，超 `kMaxExcerpt = 120` 即停在字符边界，截断尾部与非法字节丢弃不输出）。替换字节仍按 CR/LF→空格归一。用独立主机程序验证：短中文原样保留、恰好 120 字节、121 字节截断、119 ASCII+3 字节字符丢弃、CRLF 与非法字节处理均产出合法 UTF-8。
+2. **P2 纯文本 `Packages` 空列表静默显示「共 0 个」**：纯文本 `shell:` 模式无退出码、stderr 并入 stdout，命令报错文本会被 `parse_packages()` 过滤，因此 `pkg_error` 为空并显示「共 0 个 / (无应用)」。现新增 `pkg_exit_known`（跟随 `ActionView.exit_known`，切换/覆盖时复位），未知退出码时计数文案追加「（退出码未知）」、空态显示「(无应用，退出码未知)」。仍无法恢复被过滤的命令错误文本（无 `shell_v2` 时设备不提供退出码与 stderr 分离），此限制如实记录。
+3. **P2 三处回归测试未命中目标分支**（`host_tests/connection_tests.cpp`）：`v2 残留半帧` 改为「有效 exit 帧 + 尾部不完整字节 `{1,5,0}`」以命中 `pending` 非空分支；NUL 测试改为 `device::features=shell_v2\0;features=cmd;`（若去掉 NUL 截断，`\0` 会污染 token 且后段 `features=cmd` 覆盖，用例必败）；超长 banner 用例改为精确断言截断后的 feature 长度（`kMaxBannerLen - 26`）并新增「`shell_v2` 位于 4096 之后不被解析」用例；另补 `features=shell_v2;features=a=b;` 保留前值的表驱动用例。
+4. **P3** `adb_connection.cpp` 的 NUL 查找范围收口到前 `kMaxBannerLen` 字节，不再线性扫描整个 `A_CNXN` payload；本文档尾分号说明的 AOSP 行号与跳过原因（`key_value.size() != 2` 而非 `prop.empty()`）已更正。
+
+验证（软件/构建层面）：`ctest` 6/6 通过；`idf.py build` `BUILD_EXIT=0`，`esp32_adb_host.bin` `0x1f0190`，Flash Code 1,385,578 B，Flash Data 512,960 B，DIRAM 210,199 B，无编译警告。仍**无真机验证**。
 
 ## 诚实边界
 
