@@ -547,4 +547,78 @@ int main() {
     }
     c.disconnect();
   }
+  // Configurable chunk: default 8 KiB, clamped to [1, 64 KiB] and derived from
+  // the negotiated A_WRTE maxdata.
+  {
+    check(sync_chunk_size(0) == 8192);
+    check(sync_chunk_size(4096) == 4096);
+    check(sync_chunk_size(65536) == 65536);
+    check(sync_chunk_size(70000) == 65536);
+    check(sync_chunk_size(1024 * 1024) == 65536);
+    check(SyncTransferOptions::for_maxdata(4096).chunk_size == 4096);
+    check(SyncTransferOptions::for_maxdata(65536).chunk_size == 65536);
+    check(SyncTransferOptions::for_maxdata(1024 * 1024).chunk_size == 65536);
+  }
+  // Enlarged chunk round-trips: exact 64 KiB, 64 KiB + 1, and >64 KiB files,
+  // with DATA frames bounded by kSyncDataMax and the chosen chunk, plus
+  // over-limit configuration clamped to 64 KiB.
+  {
+    auto roundtrip = [&](size_t size, const SyncTransferOptions &opts) {
+      Bytes data(size);
+      for (size_t i = 0; i < size; ++i)
+        data[i] = uint8_t(i * 31 + 11);
+      MemChannel push_ch;
+      push_ch.feed(frame_bytes(OKAY, 0));
+      MemSource src(data);
+      auto res = sync_push(push_ch, "/sdcard/esp32-adb/f", src, 0644, 0,
+                           nullptr, nullptr, opts);
+      check(res.ok && res.bytes == size && res.total == size);
+      auto d = parse_frames(push_ch.out);
+      check(d.frames.size() >= 2);
+      Bytes rebuilt;
+      size_t data_frames = 0;
+      for (auto &f : d.frames) {
+        if (f.id == DATA) {
+          ++data_frames;
+          check(f.data.size() <= kSyncDataMax &&
+                f.data.size() <= sync_chunk_size(opts.chunk_size));
+          rebuilt.insert(rebuilt.end(), f.data.begin(), f.data.end());
+        }
+      }
+      check(rebuilt == data);
+      MemChannel pull_ch;
+      size_t max_frame =
+          std::min<size_t>(sync_chunk_size(opts.chunk_size), kSyncDataMax);
+      for (size_t off = 0; off < size; off += max_frame) {
+        size_t n = std::min(max_frame, size - off);
+        pull_ch.feed(frame_bytes(
+            DATA, 0, Bytes(data.begin() + off, data.begin() + off + n)));
+      }
+      pull_ch.feed(frame_bytes(DONE, 0));
+      MemSink sink;
+      auto pres = sync_pull(pull_ch, "/sdcard/esp32-adb/f", sink, size,
+                            nullptr, nullptr, opts);
+      check(pres.ok && pres.bytes == size && sink.committed &&
+            sink.data == data);
+      return data_frames;
+    };
+    check(roundtrip(65536, SyncTransferOptions{65536}) == 1);
+    check(roundtrip(65537, SyncTransferOptions{65536}) == 2);
+    check(roundtrip(150000, SyncTransferOptions{65536}) == 3);
+    // Over-limit chunk is clamped to 64 KiB rather than overflowing kSyncDataMax.
+    check(roundtrip(65536, SyncTransferOptions{70000}) == 1);
+    check(roundtrip(65537, SyncTransferOptions{70000}) == 2);
+    // Caller-owned scratch buffer (PSRAM at the ESP-IDF boundary) is used when
+    // capacity covers the chunk; an undersized buffer falls back safely.
+    Bytes scratch_bytes(65536, 0xcc);
+    SyncTransferOptions opts = SyncTransferOptions::for_maxdata(
+        65536, {scratch_bytes.data(), scratch_bytes.size()});
+    check(opts.chunk_size == 65536);
+    check(roundtrip(65537, opts) == 2);
+    SyncTransferOptions small = SyncTransferOptions::for_maxdata(
+        65536, {scratch_bytes.data(), 1024});
+    check(roundtrip(65537, small) == 2);
+    // Legacy 4 KiB maxdata keeps 4 KiB DATA chunks.
+    check(roundtrip(9000, SyncTransferOptions::for_maxdata(4096)) == 3);
+  }
 }

@@ -26,7 +26,11 @@ constexpr uint32_t STAT = 0x54415453, SEND = 0x444e4553, RECV = 0x56434552,
 // AOSP SYNC_DATA_MAX, path length limit and our streaming chunk size.
 constexpr uint32_t kSyncDataMax = 64 * 1024;
 constexpr uint32_t kSyncPathMax = 1024;
+// Default chunk kept for compatibility; upper layers may raise it up to
+// kSyncChunkMax (= kSyncDataMax) once the connection negotiated a larger
+// maxdata. A chunk must never exceed the negotiated A_WRTE maxdata.
 constexpr size_t kSyncChunkSize = 8192;
+constexpr size_t kSyncChunkMax = kSyncDataMax;
 constexpr size_t kSyncNameMax = 96;
 // POSIX S_IFREG file-type bits; sync SEND expects (type << 12) | perms.
 constexpr uint32_t kSyncModeReg = 0100000;
@@ -87,6 +91,26 @@ struct SyncSink {
 using SyncProgress = std::function<void(uint64_t bytes, uint64_t total)>;
 using SyncCancel = std::function<bool()>;
 
+// Caller-owned scratch buffer (e.g. PSRAM allocated at the ESP-IDF boundary).
+// If capacity >= the chosen chunk, sync_push/sync_pull use it without heap
+// allocation; otherwise they fall back to a bounded std::vector (on ESP-IDF,
+// CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096 sends >4 KiB vectors to PSRAM).
+struct SyncBuffer {
+  uint8_t *data = nullptr;
+  size_t capacity = 0;
+};
+// Clamps a requested chunk to [1, kSyncChunkMax]; 0 selects kSyncChunkSize.
+size_t sync_chunk_size(size_t requested = 0);
+// Chunk size and optional external buffer for one transfer. Chunks above
+// kSyncChunkMax are clamped to 64 KiB; never pass a chunk larger than the
+// negotiated A_WRTE maxdata (use for_maxdata() to derive it).
+struct SyncTransferOptions {
+  size_t chunk_size = kSyncChunkSize;
+  SyncBuffer scratch;
+  static SyncTransferOptions for_maxdata(uint32_t maxdata,
+                                         SyncBuffer scratch = {});
+};
+
 struct SyncResult {
   bool ok = false;
   bool cancelled = false;
@@ -98,11 +122,13 @@ struct SyncResult {
 SyncResult sync_push(SyncChannel &ch, const std::string &remote_path,
                      SyncSource &src, uint32_t mode, uint32_t mtime,
                      const SyncProgress &progress = nullptr,
-                     const SyncCancel &cancel = nullptr);
+                     const SyncCancel &cancel = nullptr,
+                     const SyncTransferOptions &options = {});
 SyncResult sync_pull(SyncChannel &ch, const std::string &remote_path,
                      SyncSink &sink, uint64_t expected_total = 0,
                      const SyncProgress &progress = nullptr,
-                     const SyncCancel &cancel = nullptr);
+                     const SyncCancel &cancel = nullptr,
+                     const SyncTransferOptions &options = {});
 SyncResult sync_stat(SyncChannel &ch, const std::string &remote_path,
                      SyncStat &out, const SyncCancel &cancel = nullptr);
 

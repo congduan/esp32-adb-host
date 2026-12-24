@@ -5,6 +5,7 @@
 #include "tls_transport.h"
 #include "adb_usb.h"
 #include "adb_wifi.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "key_store.h"
 #include "lwip/sockets.h"
@@ -16,6 +17,28 @@
 static const char *TAG = "mgr";
 static constexpr int kFileIoTimeoutMs = 5000;
 static constexpr int kFileTotalTimeoutMs = 300000;
+// Bounded scratch for one sync transfer. Buffers larger than 4 KiB are
+// explicitly allocated from PSRAM at the ESP-IDF boundary so that adb_core
+// stays free of ESP-IDF dependencies; if PSRAM is unavailable, sync_protocol
+// falls back to a bounded std::vector (SPIRAM_MALLOC_ALWAYSINTERNAL=4096).
+struct PsramScratch {
+  uint8_t *ptr = nullptr;
+  size_t capacity = 0;
+  explicit PsramScratch(size_t n) {
+    if (n > 4096) {
+      ptr = static_cast<uint8_t *>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM));
+      if (ptr)
+        capacity = n;
+    }
+  }
+  ~PsramScratch() {
+    if (ptr)
+      heap_caps_free(ptr);
+  }
+  PsramScratch(const PsramScratch &) = delete;
+  PsramScratch &operator=(const PsramScratch &) = delete;
+  adb::SyncBuffer view() const { return {ptr, capacity}; }
+};
 
 namespace {
 class FileSource : public adb::SyncSource {
@@ -1507,6 +1530,12 @@ void DeviceManager::do_file(const FileRequest &req, uint32_t seq) {
       if (!ch.open()) {
         err = "无法打开 sync 流";
       } else {
+        // Cap the chunk by the negotiated A_WRTE maxdata and SYNC_DATA_MAX
+        // (64 KiB), and provide PSRAM scratch for the enlarged buffer.
+        auto sync_opts =
+            adb::SyncTransferOptions::for_maxdata(conn->effective_maxdata());
+        PsramScratch scratch(sync_opts.chunk_size);
+        sync_opts.scratch = scratch.view();
         try {
           if (req.kind == FileKind::Pull) {
             adb::SyncStat st;
@@ -1530,7 +1559,7 @@ void DeviceManager::do_file(const FileRequest &req, uint32_t seq) {
               } else {
                 auto res =
                     adb::sync_pull(ch, remote_path, sink, total, progress_cb,
-                                   cancel_cb);
+                                   cancel_cb, sync_opts);
                 if (res.ok) {
                   ok = true;
                   bytes = res.bytes;
@@ -1560,7 +1589,7 @@ void DeviceManager::do_file(const FileRequest &req, uint32_t seq) {
                 auto res = adb::sync_push(ch, remote_path, src,
                                           adb::kSyncModeReg | 0644,
                                           uint32_t(st.st_mtime), progress_cb,
-                                          cancel_cb);
+                                          cancel_cb, sync_opts);
                 if (res.ok) {
                   ok = true;
                   bytes = res.bytes;

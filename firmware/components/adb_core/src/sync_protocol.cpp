@@ -160,7 +160,34 @@ void begin_pull(AdbConnection &c, const std::string &path) {
 } // namespace adb
 
 namespace adb {
+size_t sync_chunk_size(size_t requested) {
+  if (!requested)
+    return kSyncChunkSize;
+  return std::min(requested, kSyncChunkMax);
+}
+SyncTransferOptions SyncTransferOptions::for_maxdata(uint32_t maxdata,
+                                                     SyncBuffer scratch) {
+  return {sync_chunk_size(maxdata), scratch};
+}
 namespace {
+// Bounded scratch storage for one transfer: prefers the caller's external
+// buffer (PSRAM on ESP32-S3) and otherwise allocates at most kSyncChunkMax.
+class SyncScratch {
+  size_t chunk;
+  std::vector<uint8_t> owned;
+  uint8_t *ptr;
+
+public:
+  explicit SyncScratch(const SyncTransferOptions &options)
+      : chunk(sync_chunk_size(options.chunk_size)),
+        owned((options.scratch.data &&
+               options.scratch.capacity >= chunk)
+                  ? 0
+                  : chunk),
+        ptr(owned.empty() ? options.scratch.data : owned.data()) {}
+  uint8_t *data() const { return ptr; }
+  size_t size() const { return chunk; }
+};
 struct OpState {
   bool cancelled = false;
   std::string error;
@@ -333,7 +360,8 @@ SyncResult sync_stat(SyncChannel &ch, const std::string &remote_path,
 
 SyncResult sync_push(SyncChannel &ch, const std::string &remote_path,
                      SyncSource &src, uint32_t mode, uint32_t mtime,
-                     const SyncProgress &progress, const SyncCancel &cancel) {
+                     const SyncProgress &progress, const SyncCancel &cancel,
+                     const SyncTransferOptions &options) {
   SyncResult res;
   if (!validate_sync_path(remote_path)) {
     res.error = "invalid sync path";
@@ -360,7 +388,7 @@ SyncResult sync_push(SyncChannel &ch, const std::string &remote_path,
   res.total = src.size();
   if (res.total && progress)
     progress(0, res.total);
-  std::vector<uint8_t> buf(kSyncChunkSize);
+  SyncScratch buf(options);
   for (;;) {
     if (check_cancel(cancel, st)) {
       res.error = st.error;
@@ -404,7 +432,8 @@ SyncResult sync_push(SyncChannel &ch, const std::string &remote_path,
 
 SyncResult sync_pull(SyncChannel &ch, const std::string &remote_path,
                      SyncSink &sink, uint64_t expected_total,
-                     const SyncProgress &progress, const SyncCancel &cancel) {
+                     const SyncProgress &progress, const SyncCancel &cancel,
+                     const SyncTransferOptions &options) {
   SyncResult res;
   res.total = expected_total;
   if (!validate_sync_path(remote_path)) {
@@ -421,7 +450,7 @@ SyncResult sync_pull(SyncChannel &ch, const std::string &remote_path,
   }
   if (res.total && progress)
     progress(0, res.total);
-  std::vector<uint8_t> buf(kSyncChunkSize);
+  SyncScratch buf(options);
   bool done = false;
   while (!done) {
     uint8_t h[8];
