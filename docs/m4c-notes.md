@@ -10,13 +10,14 @@
 
 新增 `firmware/components/adb_core/include/adb_features.h` 与 `src/adb_features.cpp`（无 ESP-IDF 依赖，加入 `adb_core/CMakeLists.txt`）：
 
-- `BannerInfo parse_banner(const std::string &banner)`：按参考源码 `adb.cpp` 的 `parse_banner` 语义解析 `<type>::<key>=<value>;...`，仅保留 `features` 键的逗号分隔 token；token 做去空白、去空 token、去重（保序）。
-- `bool has_feature(const BannerInfo &, const char *name)`；`kFeatureShellV2 = "shell_v2"`。
+- `kMaxBannerLen = 4096`（对齐参考源码 `adb.cpp:338-343` 的 `MAX_PAYLOAD_V1` 上限）、`kMaxFeatures = 64`；头文件显式 `#include <cstddef>`。
+- `BannerInfo parse_banner(const std::string &banner)`：按参考源码 `adb.cpp` 的 `parse_banner` 语义解析 `<type>::<key>=<value>;...`，仅保留 `features` 键的逗号分隔 token；token 做去空白、去空 token、去重（保序）。防御性地先把输入截断到 `kMaxBannerLen`，用下标切片代替三次整段 `split`，`parse_features` 在 `kMaxFeatures` 处停止，避免不可信输入把小内部 DRAM 耗尽或触发 $O(N^2)$ 扫描。
+- `bool has_feature(const BannerInfo &, const char *name)`；`kFeatureShellV2 = "shell_v2"`（大小写敏感）。
 - `std::string host_banner()`：由 `kHostFeatures[]` 生成 host banner，当前返回 `host::features=shell_v2;`。
 
 ### 2. `AdbConnection` 与 `run_shell`
 
-- `adb_connection.h` / `src/adb_connection.cpp`：`connect()` 开头清空、收到设备 `A_CNXN` 时用 `parse_banner` 记录设备 banner（截断到首个 NUL，兼容有/无结尾 NUL 的 banner；`disconnect()` 同时清空）。新增只读查询 `device_info()`、`device_has_feature()`、`device_shell_v2()`；仅由持有连接的 worker 线程访问，features 数量很小，使用 `std::vector<std::string>`，无新堆分配热点与泄漏。
+- `adb_connection.h` / `src/adb_connection.cpp`：`connect()` 开头清空、收到设备 `A_CNXN` 时用 `parse_banner` 记录设备 banner（先截断到首个 NUL 兼容有/无结尾 NUL 的 banner，再截断到 `kMaxBannerLen`）。`device_banner` 生命周期不变式为「`!ready` 时必为空」：`disconnect()`、`ConnectGuard` 失败回滚、`transfer()` 断连置 `ready = false` 处及授权取消/拒绝分支均同步清空；复用同一 `AdbConnection` 也不会串台。新增只读查询 `device_info()`、`device_has_feature()`、`device_shell_v2()`；仅由持有连接的 worker 线程访问，features 数量很小且有上限，无新堆分配热点与泄漏。
 - host banner 由 `host_banner()` 生成；`A_CNXN` 的 `maxdata` 协商与切片未改。
 - `ShellResult` 新增 `bool exit_known = false;`（保持既有字段与调用点兼容）。
 - `run_shell()`：
@@ -27,8 +28,9 @@
 ### 3. 上层诚实呈现
 
 - `app_state.{h,cpp}`：`ShellView`/`ShellStatus`/`ActionView`/`ActionStatus` 增加 `exit_known`；`do_shell` 透传 `res.exit_known`；`do_action` 仅在 `exit_known` 为真时用 `exit_code != 0` 判失败与生成 `exit N` 文案，纯文本模式按输出内容解析（getprop / pm list packages / settings），不伪造失败或成功退出码；DeviceInfo 聚合多个 `getprop` 时要求全部已知才认定 `exit_known`。
-- `ui.cpp`：所有显示退出码的位置按 `exit_known` 分支，未知时显示「退出码未知（设备不支持 shell_v2）」或「完成（退出码未知）」「已停止（退出码未知）」「修改成功（退出码未知）」「已删除（退出码未知）」，不显示数字；沿用既有 30 ms 轮询 + 文本边沿更新，不新增控件、不每 tick 重建。
-- `console.cpp`：`shell` 与 `action` 结果在 `exit_known == false` 时打印 `exit unknown (device does not support shell_v2)`；无新命令，`help` 不变。
+- `ui.cpp`：所有显示退出码的位置按 `exit_known` 分支，未知时不显示数字；`action_error_text()` 在 `!exit_known` 且 `error` 非空时直接返回该错误（超时/断线/参数错误不再拼接「设备不支持 shell_v2」），仅 `error` 为空时返回 `"操作失败"`；纯文本模式下 `ForceStop`/`SettingsPut`/`SettingsDelete` 改用 `COL_WARN` 中性文案「命令已发送（退出码未知）」，把 `av.text` 截断到 120 字节并在状态区展示，且不把 `set_current_value` 乐观改写成新值或 `(已删除)`（显示「当前值: 待确认（请重新读取）」），仅 `exit_known == true` 时才显示绿色成功文案。
+- `ui.cpp` 文本更新：`update_shell_screen()` 的 `shell_status` 缓存上次文案 `shell_status_text`，仅在文案变化时调用 `lv_label_set_text`（真正的边沿更新，不新增控件、不每 tick 重建控件）；其他状态区沿用既有 30 ms 轮询。
+- `console.cpp`：`shell` 与 `action` 结果均先判断 `!error.empty()` 打印 `error: ...`，否则再按 `exit_known` 输出 `exit=%d` 或 `exit unknown (device does not support shell_v2)`；无新命令，`help` 不变。
 - 设备详情页未新增能力标签行（非必需，避免增加控件数量与快照字段）。
 
 ### 4. 主机测试
@@ -40,6 +42,10 @@
 3. `parse_banner` 表驱动用例：多 features、多段 `features=`、尾随 `;`、空 token、带空格、重复项、无 `features=` 键、空串、值里含 `=`、props 中含 `:`。
 4. host banner 精确断言 `host::features=shell_v2;`，并解析断言 features 集合只有 `shell_v2`。
 5. 既有 `shell:id` 超时用例仍用 `open_stream("shell:id", 0)` 直接测超时，不依赖 features 协商，保持原样。
+6. v2 模式无 `id==3` exit 帧/残留半帧抛 `truncated shell response`；纯文本模式空输出或以类 v2 帧头字节 `{1,5,0,0,0}` 结尾均正常返回 `exit_known == false` 不抛异常。
+7. `device_banner` 生命周期：带 `shell_v2` 连接 → `disconnect()` → `device_shell_v2() == false` → 再连无 `shell_v2` 设备退回 `shell:`；`emit(Connected)` 回调抛异常时 `ConnectGuard` 回滚清空 banner。
+8. `A_CNXN` banner 带 NUL 结尾 + NUL 后脏字节仅解析 NUL 之前内容；超长 banner / 超 64 token 在 `connect()` 与 `parse_banner()` 中触发上限保护（不崩、行为确定）。
+9. `parse_banner` 边界：`SHELL_V2` 大小写敏感不匹配、`features=shell_v2;features=;` → 空集、`features=a=b;` → 空集、`info.type` 断言。
 
 ## AOSP 对照结论（以参考源码为准）
 
@@ -53,12 +59,13 @@
 | `features` token 切分 | `transport.cpp:1247-1253`：`StringToFeatureSet` 直接 `Split(value, ",")`，**不 trim、不去空、不去重** | 与简报要求一致做 trim/去空/去重；对合法 AOSP banner 是向下兼容的超集，差异见下节 |
 | shell 服务串选择 | `commandline.cpp:696-795`：`use_shell_protocol = CanUseFeature(*features, kFeatureShell2)`；`!use_shell_protocol` 时 `shell_type_arg` 强制为空，服务串为 `shell:<cmd>`；`commandline.cpp:774-784` 明确 raw 模式只在 shell_v2 下可用，**不存在 `shell,raw:` 的纯文本退回** | 一致：`shell,v2,raw:<cmd>` / `shell:<cmd>` |
 | 纯文本输出与退出码 | `commandline.cpp:326-350`：`use_shell_protocol == false` 时只 `adb_read` 并写到 stdout，`exit_code` 保持默认 0（仅为 CLI 返回值，非设备真实退出码）；v2 时 `id == 3` 帧给出 `uint8_t` 退出码（`commandline.cpp:297-324`）；`shell_protocol.h:44-58` 定义帧 id 1/2/3 | 本实现不伪造 0，改以 `exit_known = false` 与 `exit_code = -1` 表示未知，上层如实标注 |
-| host banner 特性集 | `adb.cpp:294-316`：`<type>::features=<逗号分隔>;`；`transport.cpp:1197-1241` 列出 client 支持特性 | 仅广告 `shell_v2`，见下节 |
+| host banner 特性集 | `adb.cpp:294-316` 用 `Join(connection_properties, ';')` 生成 `<type>::features=<逗号分隔>`，**不带尾分号**；`transport.cpp:1197-1241` 列出 client 支持特性 | 仅广告 `shell_v2`，但**带尾分号** `host::features=shell_v2;`；见下节说明（尾分号用于隔离追加的 `\0`） |
+| banner 长度上限 | `adb.cpp:337-343`：`send_connect()` 限制连接 banner 不超过 `MAX_PAYLOAD_V1`（4096 B），超限直接 `LOG(FATAL)` | `kMaxBannerLen = 4096`；`connect()` 先取 NUL 再截断到 4096，`parse_banner()` 内部同样截断（超限行为：截断而非拒绝），`kMaxFeatures = 64` |
 
 ## 纯文本退回语义
 
 - 服务串：`shell:<cmd>`（PTY，非 `shell,raw:<cmd>`）。设备端 stdout 与 stderr 在 PTY 中合并，均进入 `stdout_text`；`stderr_text` 为空。
-- `exit_known = false`、`exit_code = -1`。上层不得把 `-1` 当成「命令失败」或把 0 当成「命令成功」，只按输出内容判断并以「退出码未知」文案呈现。
+- `exit_known = false`、`exit_code = -1`。上层不得把 `-1` 当成「命令失败」或把 0 当成「命令成功」，只按输出内容判断并以「退出码未知」文案呈现；写操作（`ForceStop`/`SettingsPut`/`SettingsDelete`）只用中性「命令已发送（退出码未知）」+ `COL_WARN`，不宣称「已停止/修改成功/已删除」，不乐观改写本地当前值，并在状态区展示截断后的设备输出以防吞掉合并进 stdout 的错误。
 - 原始字节不做 `decode_shell` 帧解析（避免把普通数字输出误判为 v2 帧头）。
 - PTY 可能带来 `\r\n` 换行与命令回显，纯文本模式下的输出清洗依赖上层 `trim`/`parse_packages`；真机行为未验证。
 
@@ -69,6 +76,7 @@
 - `shell_v2`：本固件实现完整的 v2 帧解析（`id=1` stdout、`id=2` stderr、`id=3` 1 字节 exit）、输出上限、截断检测，并在 `read_stream` 收到 `A_CLSE` 时回 `A_CLSE` 关闭流，与 `AOSP` 的 `ShellProtocol` 帧格式一致，故保留广告。
 - 不广告 `cmd`、`stat_v2`、`ls_v2`、`fixed_push_mkdir`、`sendrecv_v2`、`abb` 等：本固件未实现这些服务或协议扩展；sync 仍为 v1，push 目录依赖设备端自动创建。
 - 若未来本端 v2 路径收敛（例如 close 时序/交互输入不完整），应同步从 `kHostFeatures` 移除并让 `run_shell` 门控，但本轮核对后无需回退。
+- **尾分号的事实与理由**：参考源码 `adb.cpp:294-316` 用 `Join(connection_properties, ';')`，实际**不带**尾分号；本实现 `host_banner()` 返回 `host::features=shell_v2;` 带尾分号，是因为 `adb_connection.cpp:148` 在 banner 后追加 `\0`，而 `adb.cpp:409-412` 把整个 payload（含 `\0`）交给 `parse_banner`。若无尾分号，最后一个属性段会是 `features=shell_v2\0`，使 `\0` 污染最后一个 feature token；有尾分号时 `\0` 被切成独立的下一属性段，被 `adb.cpp:365-366` 的空段跳过，解析结果仍为 `{"shell_v2"}`。
 
 ## 与简报的冲突与取舍
 
@@ -76,6 +84,8 @@
 2. **token 规范化**：简报要求「去空白、去空 token、去重」，而参考源码 `StringToFeatureSet` 直接按逗号切分不 trim/去重。按简报实现规范化，并在表驱动测试中同时覆盖带空格、空 token、重复项；对符合 AOSP 格式的 banner 语义一致。
 3. **host banner 保持 `shell_v2`**：先核对 `run_shell`/`shell_protocol.*` 的 v2 帧、exit 码、stderr、close 时序均齐备，故未走「不广告 + 门控本地 v2」的备选路径，维持既有 host banner 内容但改为由特性清单生成并加精确断言。
 4. **既有 `shell:id` 用例**：`connection_tests.cpp` 中的 `c.open_stream("shell:id", 0)` 是 `open_stream` 层的超时用例，不经过 `run_shell` 与 features 协商，保持原样；`run_shell` 的既有 v2 用例随 FakeTransport 默认 banner 显式广告 `shell_v2` 继续覆盖 v2 语义。
+5. **host banner 尾分号**：与参考源码 `adb.cpp:314-316` 的无尾分号格式不同，本实现保留尾分号以隔离追加的 `\0`（见上节），并在精确断言中固定为 `host::features=shell_v2;`。
+6. **超长 banner 行为**：参考源码 `adb.cpp:340-343` 对超 4096 B 连接 banner 直接 `LOG(FATAL)`；本实现选择**截断**到 `kMaxBannerLen = 4096`（先取 NUL）并限制 features 至 `kMaxFeatures = 64`，不对等端异常输入主动终止本端，避免内部 DRAM 耗尽与 $O(N^2)$ 卡死。
 
 ## 验证结果
 
@@ -85,11 +95,11 @@
     Start 1: protocol_tests
 1/6 Test #1: protocol_tests ...................   Passed    0.01 sec
     Start 2: crypto_tests
-2/6 Test #2: crypto_tests .....................   Passed    0.24 sec
+2/6 Test #2: crypto_tests .....................   Passed    0.07 sec
     Start 3: connection_tests
-3/6 Test #3: connection_tests .................   Passed    1.04 sec
+3/6 Test #3: connection_tests .................   Passed    1.02 sec
     Start 4: pairing_tests
-4/6 Test #4: pairing_tests ....................   Passed    0.51 sec
+4/6 Test #4: pairing_tests ....................   Passed    0.49 sec
     Start 5: actions_tests
 5/6 Test #5: actions_tests ....................   Passed    0.00 sec
     Start 6: sync_tests
@@ -97,10 +107,10 @@
 
 100% tests passed, 0 tests failed out of 6
 
-Total Test time (real) =   1.82 sec
+Total Test time (real) =   1.62 sec
 ```
 
-- 固件构建：`BUILD_EXIT=0`；`esp32_adb_host.bin` `0x1efcb0`（2,030,512 B，分区余 52%）；Flash Code 1,384,466 B，Flash Data 512,820 B，DIRAM 210,175 / 341,760 B（61.5%），IRAM 16,384 / 16,384 B（100%）。构建无新增警告；未 fullclean，同一时间仅一个编译进程。
+- 固件构建（含本轮审查修复）：`BUILD_EXIT=0`；`esp32_adb_host.bin` `0x1f00a0`（2,031,776 B，分区余 52%）；Flash Code 1,385,386 B，Flash Data 512,912 B，DIRAM 210,199 / 341,760 B（61.5%），IRAM 16,384 / 16,384 B（100%）。构建无新增警告；未 fullclean，同一时间仅一个编译进程。
 
 ## 诚实边界
 

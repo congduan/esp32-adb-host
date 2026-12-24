@@ -45,7 +45,7 @@ M3a 实现范围、源码核对与待真机验证项见 [M3a 实现说明](docs/
 
 M3 首次授权提示 UI 实现范围、取消收口与验证边界见 [M3 首次授权提示 UI 实现说明](docs/m3-auth-notes.md)。
 
-## M4 — 操作面板与文件（🟡 M4a/M4b 软件与构建通过，真机待验证）
+## M4 — 操作面板与文件（🟡 M4a/M4b/M4c 软件与构建通过，真机待验证）
 
 - ✅ 快捷命令（`getprop`、`pm list packages`、`settings get/put/delete`、`am force-stop`）与结果展示（M4a 含审查修复轮：软件/构建通过，真机待验证）
 - ✅ sync 文件 push/pull（TF 卡选择）（M4b：sync v1 流式传输、TF 卡 SPI3 FATFS 挂载与降级、文件传输任务/进度/取消、Files 页与字符键盘、console `pull/push/files`；主机测试与固件构建通过，真机待验证）

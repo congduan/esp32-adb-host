@@ -8,6 +8,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- M4c review fixes: transport errors, timeouts and disconnects no longer claim
+  that the device lacks `shell_v2`; `A_CNXN` banner parsing now enforces
+  length (`kMaxBannerLen = 4096`) and feature-count (`kMaxFeatures = 64`)
+  bounds and clears cached device features on failed connect/disconnect; plain
+  `shell:` write actions (`am force-stop`, `settings put/delete`) no longer show
+  green success or optimistically overwrite the cached setting value, and
+  surface a bounded excerpt of device output instead (software/firmware build
+  passed, hardware validation pending).
 - ADB authorization no longer resends the public key forever after the phone
   rejects it; a repeated `AUTH_TOKEN` after `AUTH_RSAPUBLICKEY` now fails with
   an authorization-denied error.
