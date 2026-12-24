@@ -20,11 +20,15 @@
 #include <chrono>
 #include <deque>
 namespace adb {
+// Default window to wait for the user to accept the USB debugging prompt after
+// the host sends AUTH_RSAPUBLICKEY.
+constexpr int kAuthWaitMs = 60000;
 enum class HandshakeEvent {
-  Token,          // device requested authentication
-  SignatureSent,  // host answered with an RSA signature
-  PublicKeySent,  // host sent its public key; device should show consent UI
-  Connected,      // device accepted the connection (A_CNXN)
+  Token,                 // device requested authentication
+  SignatureSent,         // host answered with an RSA signature
+  PublicKeySent,         // host sent its public key; device should show consent UI
+  AwaitingAuthorization, // host is now waiting for the user to confirm consent
+  Connected,             // device accepted the connection (A_CNXN)
 };
 using HandshakeCallback = void (*)(void *, HandshakeEvent);
 class AdbConnection {
@@ -36,9 +40,14 @@ class AdbConnection {
   size_t queued_bytes = 0;
   HandshakeCallback event_cb = nullptr;
   void *event_ctx = nullptr;
+  bool (*cancel_cb)(void *) = nullptr;
+  void *cancel_ctx = nullptr;
+  bool awaiting_auth = false;
+  bool auth_slice = false;
   using Deadline = std::chrono::steady_clock::time_point;
   Deadline end;
   int remaining() const;
+  bool cancel_requested() const { return cancel_cb && cancel_cb(cancel_ctx); }
   void transfer(uint8_t *, size_t, bool);
   void send(const Packet &);
   Packet receive();
@@ -54,9 +63,17 @@ public:
     event_cb = cb;
     event_ctx = ctx;
   }
-  void connect(int timeout_ms = 10000);
+  // auth_wait_ms <= 0 uses kAuthWaitMs. The authorization window starts after
+  // AUTH_RSAPUBLICKEY is sent, independent of timeout_ms.
+  void connect(int timeout_ms = 10000, int auth_wait_ms = 0);
+  void set_cancel_check(bool (*cb)(void *) = nullptr, void *ctx = nullptr) {
+    cancel_cb = cb;
+    cancel_ctx = ctx;
+  }
   void disconnect();
   bool is_ready() const { return ready; }
+  bool awaiting_authorization() const { return awaiting_auth; }
+  int auth_wait_remaining_ms() const;
   void open_stream(const std::string &, int timeout_ms = 5000);
   void write_stream(const Bytes &, int timeout_ms = 5000);
   Bytes read_stream(int timeout_ms = 5000);

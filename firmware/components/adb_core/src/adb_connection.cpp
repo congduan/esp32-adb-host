@@ -31,11 +31,51 @@ int AdbConnection::remaining() const {
   return int(n);
 }
 void AdbConnection::transfer(uint8_t *b, size_t n, bool wr) {
+  static constexpr int kAuthSliceMs = 250;
   while (n) {
-    int r = wr ? t.write(b, n, remaining()) : t.read(b, n, remaining());
+    if (auth_slice && cancel_requested()) {
+      ready = stream = false;
+      awaiting_auth = false;
+      auth_slice = false;
+      t.close();
+      throw std::runtime_error("ADB authorization cancelled: 已取消等待授权");
+    }
+    int wait_ms;
+    if (auth_slice) {
+      auto d = std::chrono::duration_cast<std::chrono::milliseconds>(
+                   end - std::chrono::steady_clock::now())
+                   .count();
+      if (d <= 0) {
+        ready = stream = false;
+        awaiting_auth = false;
+        auth_slice = false;
+        t.close();
+        throw std::runtime_error(
+            "ADB authorization timeout: 等待手机确认授权超时");
+      }
+      wait_ms = int(d);
+    } else {
+      wait_ms = remaining();
+    }
+    int slice = wait_ms;
+    if (auth_slice && slice > kAuthSliceMs)
+      slice = kAuthSliceMs;
+    if (slice <= 0)
+      slice = 1;
+    int r = wr ? t.write(b, n, slice) : t.read(b, n, slice);
+    if (r == 0 && auth_slice)
+      continue;
     if (r <= 0 || size_t(r) > n) {
       ready = stream = false;
       t.close();
+      if (auth_slice && cancel_requested()) {
+        awaiting_auth = false;
+        auth_slice = false;
+        throw std::runtime_error(
+            "ADB authorization cancelled: 已取消等待授权");
+      }
+      awaiting_auth = false;
+      auth_slice = false;
       throw std::runtime_error("ADB transport timeout/closed");
     }
     b += r;
@@ -66,9 +106,19 @@ Packet AdbConnection::receive() {
     throw std::runtime_error("ADB invalid packet");
   return p;
 }
-void AdbConnection::connect(int ms) {
+int AdbConnection::auth_wait_remaining_ms() const {
+  if (!awaiting_auth)
+    return 0;
+  auto d = std::chrono::duration_cast<std::chrono::milliseconds>(
+               end - std::chrono::steady_clock::now())
+               .count();
+  return d > 0 ? int(d) : 0;
+}
+void AdbConnection::connect(int ms, int auth_ms) {
   start(ms);
   ready = stream = false;
+  awaiting_auth = false;
+  auth_slice = false;
   incoming.clear();
   queued_bytes = 0;
   if (!t.open())
@@ -78,8 +128,16 @@ void AdbConnection::connect(int ms) {
   b.push_back(0);
   send({A_CNXN, VERSION, 4096, b});
   bool signed_once = false;
+  bool pubkey_sent = false;
   bool tls = false;
   for (;;) {
+    if (awaiting_auth && cancel_requested()) {
+      ready = stream = false;
+      awaiting_auth = false;
+      auth_slice = false;
+      t.close();
+      throw std::runtime_error("ADB authorization cancelled: 已取消等待授权");
+    }
     auto p = receive();
     if (p.command == A_STLS) {
       if (tls || p.arg0 != kStlsVersion || p.arg1 || !p.data.empty()) {
@@ -102,6 +160,8 @@ void AdbConnection::connect(int ms) {
       if (!p.arg1)
         throw std::runtime_error("invalid maxdata");
       maxdata = std::min<uint32_t>(p.arg1, 4096);
+      awaiting_auth = false;
+      auth_slice = false;
       ready = true;
       emit(HandshakeEvent::Connected);
       return;
@@ -113,12 +173,24 @@ void AdbConnection::connect(int ms) {
       send({A_AUTH, AUTH_SIGNATURE, 0, key.adb_sign_token(p.data)});
       signed_once = true;
       emit(HandshakeEvent::SignatureSent);
-    } else {
+    } else if (!pubkey_sent) {
       auto pub = key.encode_adb_public_key();
       Bytes data(pub.begin(), pub.end());
       data.push_back(0);
       send({A_AUTH, AUTH_RSAPUBLICKEY, 0, data});
+      pubkey_sent = true;
+      awaiting_auth = true;
+      auth_slice = true;
+      start(auth_ms > 0 ? auth_ms : kAuthWaitMs);
       emit(HandshakeEvent::PublicKeySent);
+      emit(HandshakeEvent::AwaitingAuthorization);
+    } else {
+      ready = stream = false;
+      awaiting_auth = false;
+      auth_slice = false;
+      t.close();
+      throw std::runtime_error(
+          "ADB authorization denied: 手机端拒绝或未确认授权");
     }
   }
 }
@@ -131,6 +203,8 @@ void AdbConnection::disconnect() {
   }
   ready = false;
   stream = false;
+  awaiting_auth = false;
+  auth_slice = false;
   incoming.clear();
   queued_bytes = 0;
   t.close();

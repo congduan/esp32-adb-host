@@ -2,9 +2,12 @@
 #include "mbedtls_compat.h"
 #include "shell_protocol.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <deque>
 #include <mbedtls/pk.h>
 #include <stdexcept>
+#include <unistd.h>
 using namespace adb;
 void check(bool b) {
   if (!b)
@@ -25,6 +28,8 @@ class FakeTransport : public ITransport {
     output.insert(output.end(), b.begin(), b.end());
   }
   void packet(Packet p) {
+    if (p.command == A_AUTH && p.arg0 == AUTH_RSAPUBLICKEY)
+      ++pubkey_writes;
     if (tls_mode) {
       ++sent;
       if (sent == 1) {
@@ -120,6 +125,7 @@ public:
     return true;
   }
   size_t uploaded = 0, write_packets = 0;
+  int pubkey_writes = 0;
   FakeTransport(Crypto &k, bool f, bool u = false, bool df = false)
       : key(k), fallback(f), upload(u), double_fallback(df) {}
   bool open() override {
@@ -161,6 +167,127 @@ public:
   int read(uint8_t *, size_t, int) override { return 0; }
   int write(const uint8_t *, size_t n, int) override { return int(n); }
 };
+class AuthScriptTransport : public ITransport {
+public:
+  enum Mode { DelayCnxn, Silent, Deny };
+
+private:
+  Crypto &key;
+  Mode mode;
+  int delay_ms;
+  bool connected = false;
+  bool got_pubkey = false;
+  bool sent_cnxn = false;
+  std::deque<uint8_t> output;
+  std::chrono::steady_clock::time_point pubkey_at;
+  void queue(Packet p) {
+    auto b = encode(p);
+    output.insert(output.end(), b.begin(), b.end());
+  }
+  void packet(Packet p) {
+    if (p.command == A_CNXN) {
+      check(p.data.size() >= 4);
+      queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 42)});
+    } else if (p.command == A_AUTH && p.arg0 == AUTH_SIGNATURE) {
+      auto pem = key.export_pem();
+      mbedtls_pk_context pk;
+      mbedtls_pk_init(&pk);
+      check(!test_pk_parse_private_key(&pk, (const unsigned char *)pem.c_str(),
+                                       pem.size() + 1));
+      Bytes token(20, 42);
+      check(!mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA1, token.data(), 20,
+                               p.data.data(), p.data.size()));
+      mbedtls_pk_free(&pk);
+      queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 43)});
+    } else if (p.command == A_AUTH && p.arg0 == AUTH_RSAPUBLICKEY) {
+      ++pubkey_writes;
+      check(!got_pubkey);
+      got_pubkey = true;
+      pubkey_at = std::chrono::steady_clock::now();
+      if (mode == Deny)
+        queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 44)});
+    } else {
+      check(false);
+    }
+  }
+
+public:
+  int pubkey_writes = 0;
+  AuthScriptTransport(Crypto &k, Mode m, int delay = 0)
+      : key(k), mode(m), delay_ms(delay) {}
+  bool open() override {
+    connected = true;
+    return true;
+  }
+  void close() override { connected = false; }
+  bool is_connected() const override { return connected; }
+  int read(uint8_t *b, size_t n, int ms) override {
+    if (!output.empty()) {
+      size_t count = std::min({n, output.size(), size_t(7)});
+      for (size_t i = 0; i < count; ++i) {
+        b[i] = output.front();
+        output.pop_front();
+      }
+      return int(count);
+    }
+    if (mode == DelayCnxn && got_pubkey && !sent_cnxn) {
+      auto elapsed = std::chrono::steady_clock::now() - pubkey_at;
+      if (elapsed >= std::chrono::milliseconds(delay_ms)) {
+        sent_cnxn = true;
+        queue({A_CNXN, VERSION, 4096, {}});
+        return read(b, n, ms);
+      }
+    }
+    int wait = ms > 5 ? 5 : (ms > 0 ? ms : 1);
+    usleep(useconds_t(wait) * 1000);
+    return 0;
+  }
+  int write(const uint8_t *b, size_t n, int) override {
+    size_t count = std::min(n, size_t(11));
+    input.insert(input.end(), b, b + count);
+    if (input.size() >= 24 &&
+        input.size() == 24 + get32(input.data() + 12)) {
+      Packet p;
+      check(decode(input, p));
+      input.clear();
+      packet(p);
+    }
+    return int(count);
+  }
+
+private:
+  Bytes input;
+};
+struct CancelCtx {
+  std::atomic<bool> flag{false};
+  std::chrono::steady_clock::time_point start;
+  std::chrono::steady_clock::time_point cancel_at;
+};
+bool cancel_after_50ms(void *ctx) {
+  auto *c = static_cast<CancelCtx *>(ctx);
+  if (!c->flag.load()) {
+    auto now = std::chrono::steady_clock::now();
+    if (now - c->start >= std::chrono::milliseconds(50)) {
+      c->cancel_at = now;
+      c->flag.store(true);
+    }
+  }
+  return c->flag.load();
+}
+struct AuthEventCtx {
+  AdbConnection *conn = nullptr;
+  std::vector<HandshakeEvent> *events = nullptr;
+  bool awaiting_ok = false;
+  bool remaining_ok = false;
+};
+void auth_event_cb(void *ctx, HandshakeEvent ev) {
+  auto *c = static_cast<AuthEventCtx *>(ctx);
+  c->events->push_back(ev);
+  if (ev == HandshakeEvent::AwaitingAuthorization) {
+    c->awaiting_ok = c->conn->awaiting_authorization();
+    c->remaining_ok = c->conn->auth_wait_remaining_ms() > 0;
+  }
+}
 std::vector<HandshakeEvent> seen;
 void on_event(void *, HandshakeEvent ev) { seen.push_back(ev); }
 int main() {
@@ -189,7 +316,8 @@ int main() {
         HandshakeEvent::Token, HandshakeEvent::SignatureSent};
     if (f)
       expected.insert(expected.end(),
-                      {HandshakeEvent::Token, HandshakeEvent::PublicKeySent});
+                      {HandshakeEvent::Token, HandshakeEvent::PublicKeySent,
+                       HandshakeEvent::AwaitingAuthorization});
     expected.push_back(HandshakeEvent::Connected);
     check(seen == expected && c.is_ready());
     auto r = run_shell(c, "id");
@@ -200,13 +328,21 @@ int main() {
     AdbConnection c(t, key);
     seen.clear();
     c.set_event_callback(on_event);
-    c.connect();
+    std::string error;
+    bool failed = false;
+    try {
+      c.connect();
+    } catch (const std::runtime_error &e) {
+      failed = true;
+      error = e.what();
+    }
+    check(failed && error.find("denied") != std::string::npos);
+    check(t.pubkey_writes == 1);
     std::vector<HandshakeEvent> expected = {
         HandshakeEvent::Token, HandshakeEvent::SignatureSent,
         HandshakeEvent::Token, HandshakeEvent::PublicKeySent,
-        HandshakeEvent::Token, HandshakeEvent::PublicKeySent,
-        HandshakeEvent::Connected};
-    check(seen == expected);
+        HandshakeEvent::AwaitingAuthorization, HandshakeEvent::Token};
+    check(seen == expected && !c.is_ready());
     c.disconnect();
     check(!c.is_ready() && !t.is_connected());
   }
@@ -237,4 +373,90 @@ int main() {
     timeout = true;
   }
   check(timeout);
+  // Normal first-time authorization: CNXN arrives after the initial handshake
+  // timeout, but inside the authorization window.
+  {
+    AuthScriptTransport t(key, AuthScriptTransport::DelayCnxn, 300);
+    AdbConnection c(t, key);
+    std::vector<HandshakeEvent> events;
+    AuthEventCtx ec;
+    ec.conn = &c;
+    ec.events = &events;
+    c.set_event_callback(auth_event_cb, &ec);
+    auto start = std::chrono::steady_clock::now();
+    c.connect(200, 2000);
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    check(c.is_ready() && t.pubkey_writes == 1);
+    check(elapsed > std::chrono::milliseconds(200));
+    check(elapsed < std::chrono::milliseconds(1800));
+    std::vector<HandshakeEvent> expected = {
+        HandshakeEvent::Token, HandshakeEvent::SignatureSent,
+        HandshakeEvent::Token, HandshakeEvent::PublicKeySent,
+        HandshakeEvent::AwaitingAuthorization, HandshakeEvent::Connected};
+    check(events == expected);
+    check(ec.awaiting_ok && ec.remaining_ok);
+    check(!c.awaiting_authorization() && c.auth_wait_remaining_ms() == 0);
+  }
+  // Authorization timeout: device stays silent after the public key.
+  {
+    AuthScriptTransport t(key, AuthScriptTransport::Silent);
+    AdbConnection c(t, key);
+    std::string error;
+    bool failed = false;
+    auto start = std::chrono::steady_clock::now();
+    try {
+      c.connect(100, 150);
+    } catch (const std::runtime_error &e) {
+      failed = true;
+      error = e.what();
+    }
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    check(failed && error.find("授权") != std::string::npos);
+    check(error.find("authorization timeout") != std::string::npos);
+    check(elapsed >= std::chrono::milliseconds(120));
+    check(elapsed < std::chrono::milliseconds(2000));
+    check(!c.is_ready() && !c.awaiting_authorization() && !t.is_connected());
+  }
+  // Denied authorization: another AUTH_TOKEN after the public key must not
+  // resend the public key.
+  {
+    AuthScriptTransport t(key, AuthScriptTransport::Deny);
+    AdbConnection c(t, key);
+    std::string error;
+    bool failed = false;
+    try {
+      c.connect(200, 2000);
+    } catch (const std::runtime_error &e) {
+      failed = true;
+      error = e.what();
+    }
+    check(failed && error.find("denied") != std::string::npos);
+    check(error.find("授权") != std::string::npos);
+    check(t.pubkey_writes == 1);
+    check(!c.is_ready() && !c.awaiting_authorization());
+  }
+  // Cancellation during the authorization wait returns promptly.
+  {
+    AuthScriptTransport t(key, AuthScriptTransport::Silent);
+    AdbConnection c(t, key);
+    CancelCtx ctx;
+    ctx.start = std::chrono::steady_clock::now();
+    c.set_cancel_check(cancel_after_50ms, &ctx);
+    std::string error;
+    bool failed = false;
+    try {
+      c.connect(1000, 5000);
+    } catch (const std::runtime_error &e) {
+      failed = true;
+      error = e.what();
+    }
+    auto elapsed = std::chrono::steady_clock::now() - ctx.start;
+    check(failed && ctx.flag.load());
+    check(error.find("cancel") != std::string::npos ||
+          error.find("取消") != std::string::npos);
+    check(elapsed <= std::chrono::milliseconds(1000));
+    auto after_cancel = elapsed - (ctx.cancel_at - ctx.start);
+    check(after_cancel <= std::chrono::milliseconds(1000));
+    check(!c.is_ready() && !t.is_connected());
+  }
 }
