@@ -20,6 +20,13 @@
 #include <chrono>
 #include <deque>
 namespace adb {
+enum class HandshakeEvent {
+  Token,          // device requested authentication
+  SignatureSent,  // host answered with an RSA signature
+  PublicKeySent,  // host sent its public key; device should show consent UI
+  Connected,      // device accepted the connection (A_CNXN)
+};
+using HandshakeCallback = void (*)(void *, HandshakeEvent);
 class AdbConnection {
   ITransport &t;
   Crypto &key;
@@ -27,6 +34,8 @@ class AdbConnection {
   bool ready = false, stream = false;
   std::deque<Bytes> incoming;
   size_t queued_bytes = 0;
+  HandshakeCallback event_cb = nullptr;
+  void *event_ctx = nullptr;
   using Deadline = std::chrono::steady_clock::time_point;
   Deadline end;
   int remaining() const;
@@ -34,10 +43,20 @@ class AdbConnection {
   void send(const Packet &);
   Packet receive();
   void start(int);
+  void emit(HandshakeEvent ev) const {
+    if (event_cb)
+      event_cb(event_ctx, ev);
+  }
 
 public:
   AdbConnection(ITransport &t, Crypto &k) : t(t), key(k) {}
+  void set_event_callback(HandshakeCallback cb, void *ctx = nullptr) {
+    event_cb = cb;
+    event_ctx = ctx;
+  }
   void connect(int timeout_ms = 10000);
+  void disconnect();
+  bool is_ready() const { return ready; }
   void open_stream(const std::string &, int timeout_ms = 5000);
   void write_stream(const Bytes &, int timeout_ms = 5000);
   Bytes read_stream(int timeout_ms = 5000);

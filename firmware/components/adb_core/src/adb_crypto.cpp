@@ -20,9 +20,11 @@
 #include <mbedtls/base64.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
+#include <mbedtls/md.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/rsa.h>
 #include <mbedtls/version.h>
+#include <cstdio>
 #include <stdexcept>
 namespace adb {
 static void ok(int rc) {
@@ -120,5 +122,19 @@ std::string Crypto::encode_adb_public_key() const {
   size_t len = 0;
   ok(mbedtls_base64_encode(out, sizeof out, &len, b.data(), b.size()));
   return std::string((char *)out, len) + " esp32-adb-host";
+}
+std::string Crypto::public_key_fingerprint() const {
+  auto pub = encode_adb_public_key();
+  auto split = pub.find(' ');
+  auto key = pub.substr(0, split == std::string::npos ? pub.size() : split);
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!info)
+    throw std::runtime_error("SHA-256 unavailable");
+  unsigned char digest[32];
+  ok(mbedtls_md(info, (const unsigned char *)key.data(), key.size(), digest));
+  char hex[17];
+  for (int i = 0; i < 8; ++i)
+    std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+  return std::string(hex, 16);
 }
 } // namespace adb

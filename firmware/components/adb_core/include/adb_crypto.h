@@ -33,5 +33,7 @@ public:
   std::string export_pem() const;
   Bytes adb_sign_token(const Bytes &);
   std::string encode_adb_public_key() const;
+  // First 16 lowercase hex digits of SHA-256 over the base64 ADB public key.
+  std::string public_key_fingerprint() const;
 };
 } // namespace adb

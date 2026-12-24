@@ -85,20 +85,37 @@ void AdbConnection::connect(int ms) {
         throw std::runtime_error("invalid maxdata");
       maxdata = std::min<uint32_t>(p.arg1, 4096);
       ready = true;
+      emit(HandshakeEvent::Connected);
       return;
     }
     if (p.command != A_AUTH || p.arg0 != AUTH_TOKEN || p.data.size() != 20)
       throw std::runtime_error("unexpected handshake");
+    emit(HandshakeEvent::Token);
     if (!signed_once) {
       send({A_AUTH, AUTH_SIGNATURE, 0, key.adb_sign_token(p.data)});
       signed_once = true;
+      emit(HandshakeEvent::SignatureSent);
     } else {
       auto pub = key.encode_adb_public_key();
       Bytes data(pub.begin(), pub.end());
       data.push_back(0);
       send({A_AUTH, AUTH_RSAPUBLICKEY, 0, data});
+      emit(HandshakeEvent::PublicKeySent);
     }
   }
+}
+void AdbConnection::disconnect() {
+  try {
+    if (stream)
+      close_stream(500);
+  } catch (...) {
+    stream = false;
+  }
+  ready = false;
+  stream = false;
+  incoming.clear();
+  queued_bytes = 0;
+  t.close();
 }
 void AdbConnection::open_stream(const std::string &s, int ms) {
   start(ms);
@@ -197,27 +214,37 @@ ShellResult run_shell(AdbConnection &c, const std::string &cmd, int ms) {
   };
   c.open_stream("shell,v2,raw:" + cmd, remaining());
   ShellResult out;
-  Bytes pending;
-  while (c.stream_open()) {
-    auto b = c.read_stream(remaining());
-    pending.insert(pending.end(), b.begin(), b.end());
-    ShellFrame f;
-    while (decode_shell(pending, f)) {
-      if (f.id == 1)
-        out.stdout_text.append(f.data.begin(), f.data.end());
-      else if (f.id == 2)
-        out.stderr_text.append(f.data.begin(), f.data.end());
-      else if (f.id == 3) {
-        if (f.data.size() != 1)
-          throw std::runtime_error("invalid exit status");
-        out.exit_code = f.data[0];
+  try {
+    Bytes pending;
+    while (c.stream_open()) {
+      auto b = c.read_stream(remaining());
+      pending.insert(pending.end(), b.begin(), b.end());
+      ShellFrame f;
+      while (decode_shell(pending, f)) {
+        if (f.id == 1)
+          out.stdout_text.append(f.data.begin(), f.data.end());
+        else if (f.id == 2)
+          out.stderr_text.append(f.data.begin(), f.data.end());
+        else if (f.id == 3) {
+          if (f.data.size() != 1)
+            throw std::runtime_error("invalid exit status");
+          out.exit_code = f.data[0];
+        }
+      }
+      if (out.stdout_text.size() + out.stderr_text.size() > MAX_PAYLOAD)
+        throw std::runtime_error("shell output limit");
+    }
+    if (!pending.empty() || out.exit_code < 0)
+      throw std::runtime_error("truncated shell response");
+  } catch (...) {
+    if (c.stream_open()) {
+      try {
+        c.close_stream(200);
+      } catch (...) {
       }
     }
-    if (out.stdout_text.size() + out.stderr_text.size() > MAX_PAYLOAD)
-      throw std::runtime_error("shell output limit");
+    throw;
   }
-  if (!pending.empty() || out.exit_code < 0)
-    throw std::runtime_error("truncated shell response");
   return out;
 }
 } // namespace adb

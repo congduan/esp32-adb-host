@@ -15,6 +15,7 @@ class FakeTransport : public ITransport {
   Crypto &key;
   bool fallback;
   bool upload;
+  bool double_fallback;
   bool connected = false;
   int step = 0;
   uint32_t local = 0;
@@ -46,6 +47,18 @@ class FakeTransport : public ITransport {
         step = 3;
       }
     } else if (step == 2) {
+      auto pub = key.encode_adb_public_key();
+      check(p.command == A_AUTH && p.arg0 == AUTH_RSAPUBLICKEY &&
+            p.data.back() == 0 &&
+            std::string(p.data.begin(), p.data.end() - 1) == pub);
+      if (double_fallback) {
+        queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 44)});
+        step = 5;
+      } else {
+        queue({A_CNXN, VERSION, 4096, {}});
+        step = 3;
+      }
+    } else if (step == 5) {
       auto pub = key.encode_adb_public_key();
       check(p.command == A_AUTH && p.arg0 == AUTH_RSAPUBLICKEY &&
             p.data.back() == 0 &&
@@ -85,8 +98,8 @@ class FakeTransport : public ITransport {
 
 public:
   size_t uploaded = 0, write_packets = 0;
-  FakeTransport(Crypto &k, bool f, bool u = false)
-      : key(k), fallback(f), upload(u) {}
+  FakeTransport(Crypto &k, bool f, bool u = false, bool df = false)
+      : key(k), fallback(f), upload(u), double_fallback(df) {}
   bool open() override {
     connected = true;
     return true;
@@ -113,15 +126,65 @@ public:
     return n;
   }
 };
+class StallTransport : public ITransport {
+  bool connected = false;
+
+public:
+  bool open() override {
+    connected = true;
+    return true;
+  }
+  void close() override { connected = false; }
+  bool is_connected() const override { return connected; }
+  int read(uint8_t *, size_t, int) override { return 0; }
+  int write(const uint8_t *, size_t n, int) override { return int(n); }
+};
+std::vector<HandshakeEvent> seen;
+void on_event(void *, HandshakeEvent ev) { seen.push_back(ev); }
 int main() {
   Crypto key;
   key.generate_rsa2048();
   for (bool f : {false, true}) {
     FakeTransport t(key, f);
     AdbConnection c(t, key);
+    seen.clear();
+    c.set_event_callback(on_event);
     c.connect();
+    std::vector<HandshakeEvent> expected = {
+        HandshakeEvent::Token, HandshakeEvent::SignatureSent};
+    if (f)
+      expected.insert(expected.end(),
+                      {HandshakeEvent::Token, HandshakeEvent::PublicKeySent});
+    expected.push_back(HandshakeEvent::Connected);
+    check(seen == expected && c.is_ready());
     auto r = run_shell(c, "id");
     check(r.stdout_text == "ok" && r.stderr_text == "e" && r.exit_code == 7);
+  }
+  {
+    FakeTransport t(key, true, false, true);
+    AdbConnection c(t, key);
+    seen.clear();
+    c.set_event_callback(on_event);
+    c.connect();
+    std::vector<HandshakeEvent> expected = {
+        HandshakeEvent::Token, HandshakeEvent::SignatureSent,
+        HandshakeEvent::Token, HandshakeEvent::PublicKeySent,
+        HandshakeEvent::Token, HandshakeEvent::PublicKeySent,
+        HandshakeEvent::Connected};
+    check(seen == expected);
+    c.disconnect();
+    check(!c.is_ready() && !t.is_connected());
+  }
+  {
+    StallTransport t;
+    AdbConnection c(t, key);
+    bool failed = false;
+    try {
+      c.connect(10);
+    } catch (const std::runtime_error &) {
+      failed = true;
+    }
+    check(failed && !c.is_ready() && !t.is_connected());
   }
   FakeTransport t(key, false, true);
   AdbConnection c(t, key);

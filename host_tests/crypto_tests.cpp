@@ -44,6 +44,10 @@ int main() {
   auto pub = c.encode_adb_public_key();
   auto split = pub.find(' ');
   check(pub.substr(split) == " esp32-adb-host");
+  auto fp = c.public_key_fingerprint();
+  check(fp.size() == 16 && fp == imported.public_key_fingerprint());
+  for (char ch : fp)
+    check((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
   unsigned char b[524];
   size_t n;
   check(!mbedtls_base64_decode(b, sizeof b, &n,
