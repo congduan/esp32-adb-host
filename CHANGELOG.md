@@ -38,6 +38,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Device feature negotiation (M4c): parse the device `A_CNXN` banner
+  `features=` list, gate `shell,v2,raw:` on `shell_v2`, and fall back to plain
+  `shell:` (raw stdout, exit code unknown) otherwise; host banner advertises
+  only `shell_v2`; UI, console and actions report "exit code unknown" instead
+  of a fabricated exit code (software/firmware build passed, hardware
+  validation pending).
 - First-time ADB authorization prompt UI (M3): `AdbConnection::connect()` now
   accepts an authorization wait window (`kAuthWaitMs`, default 60 s) started
   after `AUTH_RSAPUBLICKEY`, emits `AwaitingAuthorization`, reports distinct
