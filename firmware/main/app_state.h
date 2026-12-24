@@ -82,6 +82,40 @@ struct ActionStatus {
   ActionKind kind = ActionKind::DeviceInfo;
 };
 
+enum class FileKind { Pull, Push };
+
+struct FileRequest {
+  FileKind kind = FileKind::Pull;
+  std::string local_name;  // TF card filename (under /sdcard/)
+  std::string remote_name; // phone filename (under /sdcard/esp32-adb/)
+};
+
+struct FileView {
+  bool busy = false;
+  bool done = false;
+  bool failed = false;
+  bool cancelled = false;
+  uint32_t seq = 0;
+  FileKind kind = FileKind::Pull;
+  std::string local_name;
+  std::string remote_name;
+  uint64_t bytes = 0;
+  uint64_t bytes_total = 0;
+  std::string message;
+  std::string error;
+};
+
+// Lightweight status polled by the UI every 30 ms; contains no strings.
+struct FileStatus {
+  bool busy = false;
+  bool done = false;
+  bool failed = false;
+  uint32_t seq = 0;
+  FileKind kind = FileKind::Pull;
+  uint64_t bytes = 0;
+  uint64_t bytes_total = 0;
+};
+
 struct ShellView {
   bool busy = false;
   bool done = false;
@@ -105,11 +139,12 @@ struct KeyView {
 
 class DeviceManager {
   struct WorkItem {
-    enum Type { Connect, Disconnect, Shell, Action } type;
+    enum Type { Connect, Disconnect, Shell, Action, File } type;
     int id = 0;
     uint32_t seq = 0;
     std::string cmd;
     ActionRequest action;
+    FileRequest file;
   };
 
   mutable std::mutex lock;
@@ -123,6 +158,8 @@ class DeviceManager {
 
   ShellView shell;
   ActionView action;
+  FileView file;
+  std::atomic<bool> file_cancel{false};
   int session_id = 0; // protected by lock
   int connecting_id = 0; // worker-only
   std::atomic<int> pending_disconnect_id{0};
@@ -139,6 +176,7 @@ class DeviceManager {
   void do_disconnect();
   void do_shell(const std::string &cmd, uint32_t seq);
   void do_action(const ActionRequest &req, uint32_t seq);
+  void do_file(const FileRequest &req, uint32_t seq);
   void fail_device(int id, const std::string &reason);
   void handle_adb_event(adb::HandshakeEvent ev);
   static void adb_event_cb(void *ctx, adb::HandshakeEvent ev) {
@@ -170,6 +208,11 @@ public:
   bool wait_action(uint32_t seq, ActionView &out, int timeout_ms);
   ActionView action_view() const;
   ActionStatus action_status() const;
+  bool submit_file(const FileRequest &req, uint32_t *seq_out = nullptr);
+  bool wait_file(uint32_t seq, FileView &out, int timeout_ms);
+  FileView file_view() const;
+  FileStatus file_status() const;
+  void cancel_file();
   void regen_key();
   void usb_attached();
   void usb_detached();

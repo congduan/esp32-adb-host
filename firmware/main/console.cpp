@@ -1,5 +1,6 @@
 #include "console.h"
 #include "pairing_manager.h"
+#include "storage.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <cstdio>
@@ -75,6 +76,7 @@ static void task(void *arg) {
     if (cmd == "help") {
       puts("help | devices | scan | wifi <ip> [port] | connect <n> | "
            "shell <cmd> | action info|packages|get|put|del|stop ... | "
+           "pull <remote_name> | push <local_name> [remote_name] | files | "
            "disconnect | pair | paircode <6位> | mdns | pairstatus | "
            "key info | key regen");
     } else if (cmd == "devices" || cmd == "list") {
@@ -203,6 +205,73 @@ static void task(void *arg) {
             printf("error: %s\n", v.error.c_str());
           printf("exit=%d\n", v.exit_code);
         }
+      }
+    } else if (cmd == "pull") {
+      std::string name, extra;
+      in >> name;
+      if (name.empty() || (in >> extra)) {
+        puts("usage: pull <remote_name>");
+      } else {
+        FileRequest req;
+        req.kind = FileKind::Pull;
+        req.remote_name = name;
+        req.local_name = name;
+        uint32_t seq = 0;
+        if (!m.submit_file(req, &seq)) {
+          puts("pull rejected (invalid name, not connected, no card or busy)");
+        } else {
+          FileView v;
+          if (!m.wait_file(seq, v, 310000))
+            puts("pull timeout");
+          if (!v.error.empty())
+            printf("error: %s\n", v.error.c_str());
+          else
+            printf("%s bytes=%llu total=%llu\n", v.message.c_str(),
+                   (unsigned long long)v.bytes,
+                   (unsigned long long)v.bytes_total);
+        }
+      }
+    } else if (cmd == "push") {
+      std::string local, remote, extra;
+      in >> local;
+      if (local.empty()) {
+        puts("usage: push <local_name> [remote_name]");
+      } else if (in >> remote) {
+        if (in >> extra) {
+          puts("usage: push <local_name> [remote_name]");
+          local.clear();
+        }
+      }
+      if (!local.empty()) {
+        FileRequest req;
+        req.kind = FileKind::Push;
+        req.local_name = local;
+        req.remote_name = remote.empty() ? local : remote;
+        uint32_t seq = 0;
+        if (!m.submit_file(req, &seq)) {
+          puts("push rejected (invalid name, not connected, no card or busy)");
+        } else {
+          FileView v;
+          if (!m.wait_file(seq, v, 310000))
+            puts("push timeout");
+          if (!v.error.empty())
+            printf("error: %s\n", v.error.c_str());
+          else
+            printf("%s bytes=%llu total=%llu\n", v.message.c_str(),
+                   (unsigned long long)v.bytes,
+                   (unsigned long long)v.bytes_total);
+        }
+      }
+    } else if (cmd == "files") {
+      if (!storage_mounted()) {
+        printf("TF card not mounted: %s %s\n", storage_status_text(),
+               storage_error());
+      } else {
+        auto files = storage_list("/sdcard");
+        printf("TF card files: %u (free %llu bytes)\n", unsigned(files.size()),
+               (unsigned long long)storage_free_bytes());
+        for (auto &f : files)
+          printf("  %s %u\n", f.name.c_str(), unsigned(f.size));
       }
     } else if (cmd == "disconnect") {
       m.disconnect();

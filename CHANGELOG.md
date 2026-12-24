@@ -31,6 +31,24 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Sync v1 file transfer layer in `adb_core`: streaming `push`/`pull` state
+  machines (`SEND`/`DATA`/`DONE`/`OKAY`/`FAIL`, `RECV`, `STAT` 16-byte reply),
+  incremental `SyncChannel` IO abstraction, `AdbConnection` stream adapter,
+  filename sanitizer/path builders, and host `sync_tests` covering frame
+  round-trips, FAIL/EOF/timeout paths, multi-chunk files >64 KiB, sanitizer
+  rejection table and path assertions (software/firmware build passed, hardware
+  validation pending).
+- TF card storage component: background SPI3 (MOSI 1/CLK 2/MISO 3/CS 41)
+  FATFS mount at `/sdcard`, bounded one-level `storage_list`, free-space query,
+  and graceful unmounted fallback; FATFS long filenames (heap) and UTF-8 API
+  enabled in `sdkconfig.defaults`.
+- DeviceManager `File` task reusing the single worker/stream with lightweight
+  `file_status()` polling, per-chunk progress, cancel flag, per-block/total
+  timeouts, and clean disconnect drain; console `pull <name>`,
+  `push <local> [remote]` and `files`.
+- UI Files screen: TF card status/free space, pull via character keypad
+  (a-z/A-Z shift, digits and `. _ -`, bounded widgets), push via bounded
+  8-slot virtual local-file list, progress bar/bytes, cancel and result text.
 - TLS 1.3 transport, client certificate generation and end-to-end wireless
   debugging pairing over TLS (M3b; host tests and firmware build passed,
   hardware interoperability pending).

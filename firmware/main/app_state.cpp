@@ -1,5 +1,7 @@
 #include "app_state.h"
 #include "adb_actions.h"
+#include "sync_protocol.h"
+#include "storage.h"
 #include "tls_transport.h"
 #include "adb_usb.h"
 #include "adb_wifi.h"
@@ -10,7 +12,82 @@
 #include <cctype>
 #include <cstdio>
 #include <stdexcept>
+#include <sys/stat.h>
 static const char *TAG = "mgr";
+static constexpr int kFileIoTimeoutMs = 5000;
+static constexpr int kFileTotalTimeoutMs = 300000;
+
+namespace {
+class FileSource : public adb::SyncSource {
+  FILE *f = nullptr;
+  uint64_t sz = 0;
+
+public:
+  FileSource(FILE *fp, uint64_t size) : f(fp), sz(size) {}
+  ~FileSource() override {
+    if (f)
+      fclose(f);
+  }
+  int read(uint8_t *buf, size_t len) override {
+    size_t n = fread(buf, 1, len, f);
+    if (n == 0)
+      return ferror(f) ? -1 : 0;
+    return int(n);
+  }
+  uint64_t size() const override { return sz; }
+};
+
+class FileSink : public adb::SyncSink {
+  std::string tmp_path;
+  std::string final_path;
+  FILE *f = nullptr;
+  bool committed = false;
+
+public:
+  FileSink(std::string tmp, std::string final_path)
+      : tmp_path(std::move(tmp)), final_path(std::move(final_path)) {}
+  ~FileSink() override { abort(); }
+  bool open() {
+    f = fopen(tmp_path.c_str(), "wb");
+    return f != nullptr;
+  }
+  bool write(const uint8_t *buf, size_t len) override {
+    if (!f)
+      return false;
+    if (len && fwrite(buf, 1, len, f) != len)
+      return false;
+    return true;
+  }
+  bool commit() override {
+    if (!f)
+      return false;
+    bool ok = fflush(f) == 0 && ferror(f) == 0;
+    fclose(f);
+    f = nullptr;
+    if (!ok) {
+      remove(tmp_path.c_str());
+      return false;
+    }
+    if (rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+      remove(final_path.c_str());
+      if (rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        remove(tmp_path.c_str());
+        return false;
+      }
+    }
+    committed = true;
+    return true;
+  }
+  void abort() override {
+    if (f) {
+      fclose(f);
+      f = nullptr;
+    }
+    if (!committed && !tmp_path.empty())
+      remove(tmp_path.c_str());
+  }
+};
+} // namespace
 
 static std::string trim_text(const std::string &s) {
   size_t a = 0, b = s.size();
@@ -433,6 +510,7 @@ bool DeviceManager::connect(int id) {
   return true;
 }
 void DeviceManager::disconnect() {
+  file_cancel.store(true);
   WorkItem item;
   item.type = WorkItem::Disconnect;
   enqueue(std::move(item));
@@ -633,6 +711,111 @@ ActionStatus DeviceManager::action_status() const {
   s.kind = action.kind;
   return s;
 }
+bool DeviceManager::submit_file(const FileRequest &req, uint32_t *seq_out) {
+  std::string local = req.local_name, remote = req.remote_name;
+  if (req.kind == FileKind::Pull) {
+    if (remote.empty())
+      remote = local;
+    if (local.empty())
+      local = remote;
+  } else {
+    if (local.empty())
+      return false;
+    if (remote.empty())
+      remote = local;
+  }
+  std::string lclean, rclean;
+  if (!adb::sanitize_sync_name(local, lclean) ||
+      !adb::sanitize_sync_name(remote, rclean))
+    return false;
+  if (!storage_mounted())
+    return false;
+  std::lock_guard<std::mutex> g(lock);
+  if (file.busy || !session_id)
+    return false;
+  auto it = find_locked(devices, session_id);
+  if (it == devices.end() || it->state != DeviceState::connected)
+    return false;
+  uint32_t next_seq = file.seq + 1;
+  file = FileView{};
+  file.busy = true;
+  file.seq = next_seq;
+  file.kind = req.kind;
+  file.local_name = lclean;
+  file.remote_name = rclean;
+  file_cancel.store(false);
+  if (seq_out)
+    *seq_out = file.seq;
+  WorkItem item;
+  item.type = WorkItem::File;
+  item.seq = file.seq;
+  item.file.kind = req.kind;
+  item.file.local_name = lclean;
+  item.file.remote_name = rclean;
+  {
+    std::lock_guard<std::mutex> wg(work_lock);
+    queue.push_back(std::move(item));
+  }
+  return true;
+}
+bool DeviceManager::wait_file(uint32_t seq, FileView &out, int timeout_ms) {
+  auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> g(lock);
+      if (file.seq != seq) {
+        out = FileView{};
+        out.seq = seq;
+        out.done = true;
+        out.failed = true;
+        out.error = "结果已被新操作覆盖";
+        return false;
+      }
+      if (file.done) {
+        out = file;
+        return true;
+      }
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      std::lock_guard<std::mutex> g(lock);
+      if (file.seq != seq) {
+        out = FileView{};
+        out.seq = seq;
+        out.done = true;
+        out.failed = true;
+        out.error = "结果已被新操作覆盖";
+        return false;
+      }
+      out = file;
+      if (!out.done)
+        out.error = "等待文件传输超时";
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+FileView DeviceManager::file_view() const {
+  std::lock_guard<std::mutex> g(lock);
+  return file;
+}
+FileStatus DeviceManager::file_status() const {
+  std::lock_guard<std::mutex> g(lock);
+  FileStatus s;
+  s.busy = file.busy;
+  s.done = file.done;
+  s.failed = file.failed;
+  s.seq = file.seq;
+  s.kind = file.kind;
+  s.bytes = file.bytes;
+  s.bytes_total = file.bytes_total;
+  return s;
+}
+void DeviceManager::cancel_file() {
+  std::lock_guard<std::mutex> g(lock);
+  if (file.busy)
+    file_cancel.store(true);
+}
 void DeviceManager::fail_device(int id, const std::string &reason) {
   std::lock_guard<std::mutex> g(lock);
   auto it = find_locked(devices, id);
@@ -827,7 +1010,8 @@ void DeviceManager::do_disconnect() {
     queue.erase(std::remove_if(queue.begin(), queue.end(),
                                [](const WorkItem &w) {
                                  return w.type == WorkItem::Shell ||
-                                        w.type == WorkItem::Action;
+                                        w.type == WorkItem::Action ||
+                                        w.type == WorkItem::File;
                                }),
                 queue.end());
   }
@@ -847,6 +1031,16 @@ void DeviceManager::do_disconnect() {
   std::vector<std::pair<std::string, std::string>>().swap(action.pairs);
   std::vector<std::string>().swap(action.items);
   std::string().swap(action.text);
+  if (file.busy) {
+    file.busy = false;
+    file.done = true;
+    file.failed = true;
+    file.error = "已断开";
+  }
+  std::string().swap(file.local_name);
+  std::string().swap(file.remote_name);
+  std::string().swap(file.message);
+  file_cancel.store(false);
   for (auto &d : devices) {
     if (d.lost) {
       if (d.id == id) {
@@ -1116,6 +1310,163 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
     }
   }
 }
+void DeviceManager::do_file(const FileRequest &req, uint32_t seq) {
+  bool ok = false;
+  bool cancelled = false;
+  std::string err, msg;
+  uint64_t bytes = 0, total = 0;
+  auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kFileTotalTimeoutMs);
+  bool timed_out = false;
+  auto cancel_cb = [&]() {
+    if (file_cancel.load())
+      return true;
+    if (pending_disconnect_id.load() != 0)
+      return true;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      timed_out = true;
+      return true;
+    }
+    return false;
+  };
+  auto progress_cb = [&](uint64_t b, uint64_t t) {
+    bytes = b;
+    if (t)
+      total = t;
+    std::lock_guard<std::mutex> g(lock);
+    if (file.seq == seq) {
+      file.bytes = b;
+      if (t)
+        file.bytes_total = t;
+    }
+  };
+  auto cancel_reason = [&]() -> std::string {
+    if (timed_out)
+      return "传输超时";
+    if (file_cancel.load())
+      return "已取消";
+    if (pending_disconnect_id.load() != 0)
+      return "已断开";
+    return "已取消";
+  };
+  if (!conn || !transport || !transport->is_connected()) {
+    err = "未连接";
+  } else if (!storage_mounted()) {
+    err = "未检测到 TF 卡";
+  } else {
+    std::string local_path, remote_path;
+    if (!adb::build_local_path(req.local_name, local_path) ||
+        !adb::build_remote_path(req.remote_name, remote_path)) {
+      err = "文件名无效";
+    } else {
+      adb::AdbSyncChannel ch(*conn, kFileIoTimeoutMs);
+      if (!ch.open()) {
+        err = "无法打开 sync 流";
+      } else {
+        try {
+          if (req.kind == FileKind::Pull) {
+            adb::SyncStat st;
+            auto sr = adb::sync_stat(ch, remote_path, st);
+            if (!sr.ok) {
+              cancelled = sr.cancelled;
+              err = sr.cancelled ? cancel_reason() : sr.error;
+            } else if (!st.exists()) {
+              err = "远端文件不存在";
+            } else {
+              total = st.size;
+              {
+                std::lock_guard<std::mutex> g(lock);
+                if (file.seq == seq)
+                  file.bytes_total = total;
+              }
+              std::string tmp = local_path + ".part";
+              FileSink sink(tmp, local_path);
+              if (!sink.open()) {
+                err = "无法创建本地文件";
+              } else {
+                auto res =
+                    adb::sync_pull(ch, remote_path, sink, total, progress_cb,
+                                   cancel_cb);
+                if (res.ok) {
+                  ok = true;
+                  bytes = res.bytes;
+                  msg = "已保存到 " + local_path;
+                } else {
+                  cancelled = res.cancelled;
+                  err = res.cancelled ? cancel_reason() : res.error;
+                }
+              }
+            }
+          } else {
+            struct stat st;
+            if (stat(local_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+              err = "本地文件不存在";
+            } else {
+              total = uint64_t(st.st_size);
+              {
+                std::lock_guard<std::mutex> g(lock);
+                if (file.seq == seq)
+                  file.bytes_total = total;
+              }
+              FILE *f = fopen(local_path.c_str(), "rb");
+              if (!f) {
+                err = "无法打开本地文件";
+              } else {
+                FileSource src(f, total);
+                auto res = adb::sync_push(ch, remote_path, src, 0644,
+                                          uint32_t(st.st_mtime), progress_cb,
+                                          cancel_cb);
+                if (res.ok) {
+                  ok = true;
+                  bytes = res.bytes;
+                  msg = "已推送到 " + remote_path;
+                } else {
+                  cancelled = res.cancelled;
+                  err = res.cancelled ? cancel_reason() : res.error;
+                }
+              }
+            }
+          }
+        } catch (const std::exception &e) {
+          err = e.what();
+        }
+        ch.close();
+      }
+    }
+  }
+  bool alive = transport && transport->is_connected();
+  {
+    std::lock_guard<std::mutex> g(lock);
+    if (file.seq == seq) {
+      file.busy = false;
+      file.done = true;
+      file.failed = !ok;
+      file.cancelled = cancelled;
+      file.bytes = bytes;
+      file.bytes_total = total;
+      file.error = err;
+      file.message = msg;
+    }
+  }
+  if (!ok && !alive) {
+    if (transport)
+      transport->close();
+    conn.reset();
+    transport.reset();
+    crypto.reset();
+    std::lock_guard<std::mutex> g(lock);
+    int id = session_id;
+    session_id = 0;
+    if (id) {
+      auto it = find_locked(devices, id);
+      if (it != devices.end() && !it->lost) {
+        it->state = DeviceState::error;
+        it->reason = "连接断开: " + err;
+        ++generation_;
+      }
+    }
+  }
+}
 void DeviceManager::worker_loop() {
   auto last_scan = std::chrono::steady_clock::now() - std::chrono::seconds(5);
   for (;;) {
@@ -1153,6 +1504,8 @@ void DeviceManager::worker_loop() {
         do_shell(item.cmd, item.seq);
       else if (item.type == WorkItem::Action)
         do_action(item.action, item.seq);
+      else if (item.type == WorkItem::File)
+        do_file(item.file, item.seq);
       continue;
     }
     vTaskDelay(pdMS_TO_TICKS(50));

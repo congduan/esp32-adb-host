@@ -43,12 +43,14 @@ M3b 配置、接线与验证边界见 [M3b 实现说明](docs/m3b-notes.md)。
 
 M3a 实现范围、源码核对与待真机验证项见 [M3a 实现说明](docs/m3a-notes.md)。
 
-## M4 — 操作面板与文件
+## M4 — 操作面板与文件（🟡 M4a/M4b 软件与构建通过，真机待验证）
 
 - ✅ 快捷命令（`getprop`、`pm list packages`、`settings get/put/delete`、`am force-stop`）与结果展示（M4a 含审查修复轮：软件/构建通过，真机待验证）
-- ⬜ sync 文件 push/pull（TF 卡选择）
+- ✅ sync 文件 push/pull（TF 卡选择）（M4b：sync v1 流式传输、TF 卡 SPI3 FATFS 挂载与降级、文件传输任务/进度/取消、Files 页与字符键盘、console `pull/push/files`；主机测试与固件构建通过，真机待验证）
 - ⬜ 视觉打磨（圆屏设计规范，触控 ≥48dp，动效克制）
-- ⬜ 设置页（AP SSID/密码、快捷命令编辑）
+- ⬜ 设置页（AP SSID/密码、快捷命令编辑）——M4b 未包含
+
+M4b 实现范围、协议决策、TF 卡挂载事实与验证边界见 [M4b 实现说明](docs/m4b-notes.md)；勾选仅表示主机测试与固件构建通过，未做真机验证。
 
 M4a 实现范围、API 取舍与验证边界见 [M4a 实现说明](docs/m4a-notes.md)；勾选仅表示主机测试与固件构建通过，未做真机验证。
 

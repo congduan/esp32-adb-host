@@ -1,8 +1,10 @@
 #include "ui.h"
 #include "adb_actions.h"
+#include "sync_protocol.h"
 #include "app_state.h"
 #include "pairing_manager.h"
 #include "qrcodegen.h"
+#include "storage.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -30,6 +32,8 @@ enum class Screen {
   Packages,
   Package,
   Setting,
+  Files,
+  PushList,
 };
 static Screen current_screen = Screen::List;
 static int current_id = -1;
@@ -45,6 +49,7 @@ static lv_obj_t *dev_shell_btn = nullptr;
 static lv_obj_t *dev_port_btn = nullptr;
 static lv_obj_t *dev_port_lbl = nullptr;
 static lv_obj_t *dev_actions_btn = nullptr;
+static lv_obj_t *dev_files_btn = nullptr;
 static lv_obj_t *dev_info_box = nullptr;
 
 enum class KeypadMode { Port, PairCode, SettingValue };
@@ -148,6 +153,49 @@ static std::vector<lv_obj_t *> preset_btns;
 static std::string shell_log;
 static uint32_t shell_last_seq = 0;
 static bool shell_was_busy = false;
+
+// Character keypad overlay for remote filenames.
+static lv_obj_t *name_pad = nullptr;
+static lv_obj_t *name_input_lbl = nullptr;
+static lv_obj_t *name_grid = nullptr;
+static lv_obj_t *name_mode_lbl = nullptr;
+static std::string name_input;
+static bool name_shift = false;
+static bool name_symbols = false;
+
+// Files screen.
+static lv_obj_t *files_tf_lbl = nullptr;
+static lv_obj_t *files_bar = nullptr;
+static lv_obj_t *files_prog_lbl = nullptr;
+static lv_obj_t *files_status_lbl = nullptr;
+static lv_obj_t *files_pull_btn = nullptr;
+static lv_obj_t *files_push_btn = nullptr;
+static lv_obj_t *files_cancel_btn = nullptr;
+static lv_obj_t *files_cancel_lbl = nullptr;
+static lv_obj_t *files_back_btn = nullptr;
+static uint32_t files_seen_seq = 0;
+static bool files_busy_cached = false;
+static bool files_cancelling = false;
+static std::string files_status_text;
+static uint32_t files_status_color = 0x9aa4b2;
+static std::string files_tf_text;
+static std::string files_prog_text;
+static StorageState files_tf_state = StorageState::NotStarted;
+static uint64_t files_free_bytes = 0;
+static bool files_free_valid = false;
+
+// Push local-file list screen (virtualized, 8 recycled rows).
+static lv_obj_t *push_sub = nullptr;
+static lv_obj_t *push_list = nullptr;
+static lv_obj_t *push_spacer = nullptr;
+static lv_obj_t *push_empty = nullptr;
+static constexpr int kPushRowSlots = 8;
+static constexpr int kPushRowH = 52;
+static constexpr int kPushRowBtnH = 48;
+static lv_obj_t *push_rows[kPushRowSlots] = {};
+static lv_obj_t *push_row_lbls[kPushRowSlots] = {};
+static int push_row_idx[kPushRowSlots] = {};
+static std::vector<StorageFile> push_items;
 
 static constexpr uint32_t COL_PRIMARY = 0x4c8dff;
 static constexpr uint32_t COL_SUCCESS = 0x34c759;
@@ -328,6 +376,18 @@ static void close_keypad() {
   keypad_setting_ns.clear();
   keypad_setting_key.clear();
 }
+static void close_name_pad() {
+  if (name_pad) {
+    lv_obj_delete_async(name_pad);
+    name_pad = nullptr;
+  }
+  name_input_lbl = nullptr;
+  name_grid = nullptr;
+  name_mode_lbl = nullptr;
+  name_input.clear();
+  name_shift = false;
+  name_symbols = false;
+}
 static void close_confirm() {
   if (confirm_overlay) {
     lv_obj_delete_async(confirm_overlay);
@@ -340,6 +400,7 @@ static void close_confirm() {
 }
 static void close_overlays() {
   close_keypad();
+  close_name_pad();
   close_confirm();
 }
 static void reset_screen_refs() {
@@ -347,6 +408,7 @@ static void reset_screen_refs() {
   dev_connect_btn = dev_connect_lbl = dev_shell_btn = nullptr;
   dev_port_btn = dev_port_lbl = nullptr;
   dev_actions_btn = nullptr;
+  dev_files_btn = nullptr;
   dev_info_box = nullptr;
   shell_title = shell_dev_lbl = shell_out_cont = shell_out_lbl = nullptr;
   shell_status = nullptr;
@@ -365,6 +427,17 @@ static void reset_screen_refs() {
   pd_name = pd_status = pd_stop_btn = pd_stop_lbl = nullptr;
   set_title = set_ns = set_value = set_status = nullptr;
   set_edit_btn = set_del_btn = nullptr;
+  files_tf_lbl = files_bar = files_prog_lbl = files_status_lbl = nullptr;
+  files_pull_btn = files_push_btn = files_cancel_btn = nullptr;
+  files_cancel_lbl = files_back_btn = nullptr;
+  files_prog_text.clear();
+  files_tf_text.clear();
+  push_sub = push_list = push_spacer = push_empty = nullptr;
+  for (int i = 0; i < kPushRowSlots; ++i) {
+    push_rows[i] = nullptr;
+    push_row_lbls[i] = nullptr;
+    push_row_idx[i] = -1;
+  }
 }
 
 // ---------- List screen ----------
@@ -378,11 +451,14 @@ static void show_device_info(int id);
 static void show_packages(int id, bool reuse = false);
 static void show_package(int id, const std::string &pkg);
 static void show_setting(int id, int index);
+static void show_files(int id);
+static void show_push_list(int id);
 static void update_actions_screen();
 static void update_device_info_screen();
 static void update_packages_screen();
 static void update_package_screen();
 static void update_setting_screen();
+static void update_files_screen();
 
 static void card_clicked(lv_event_t *e) {
   int id = int(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
@@ -806,6 +882,12 @@ static void update_device_screen() {
     else
       lv_obj_add_state(dev_actions_btn, LV_STATE_DISABLED);
   }
+  if (dev_files_btn) {
+    if (d->state == DeviceState::connected)
+      lv_obj_remove_state(dev_files_btn, LV_STATE_DISABLED);
+    else
+      lv_obj_add_state(dev_files_btn, LV_STATE_DISABLED);
+  }
 }
 static void connect_clicked(lv_event_t *) {
   auto devices = manager->snapshot();
@@ -829,6 +911,12 @@ static void actions_clicked(lv_event_t *) {
   const Device *d = find_device(devices, current_id);
   if (d && d->state == DeviceState::connected)
     show_actions(current_id);
+}
+static void files_clicked(lv_event_t *) {
+  auto devices = manager->snapshot();
+  const Device *d = find_device(devices, current_id);
+  if (d && d->state == DeviceState::connected)
+    show_files(current_id);
 }
 static void back_clicked(lv_event_t *) { show_list(); }
 static void port_clicked(lv_event_t *) {
@@ -854,37 +942,39 @@ static void show_device(int id) {
   dev_sub = make_label(s, (d->transport + " · " + d->endpoint).c_str(),
                        &body_font, COL_MUTED, 300, 74);
   dev_info_box = lv_obj_create(s);
-  lv_obj_set_size(dev_info_box, 310, 86);
+  lv_obj_set_size(dev_info_box, 310, 76);
   lv_obj_align(dev_info_box, LV_ALIGN_TOP_MID, 0, 100);
   lv_obj_set_style_bg_opa(dev_info_box, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(dev_info_box, 0, 0);
   lv_obj_set_style_pad_all(dev_info_box, 0, 0);
-  lv_obj_set_style_pad_row(dev_info_box, 4, 0);
+  lv_obj_set_style_pad_row(dev_info_box, 2, 0);
   lv_obj_set_flex_flow(dev_info_box, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_scroll_dir(dev_info_box, LV_DIR_VER);
   lv_obj_set_scrollbar_mode(dev_info_box, LV_SCROLLBAR_MODE_OFF);
   dev_status =
       make_flex_label(dev_info_box, "", &body_font, 0xffffff, 300);
   dev_fp = make_flex_label(dev_info_box, "", &small_font, COL_MUTED, 300);
-  int y = 192;
+  int y1 = 178, y2 = 230, y3 = 282, y4 = 334;
   if (!d->usb) {
-    dev_port_btn = make_button(s, "端口 5555", 210, 48, port_clicked);
-    lv_obj_align(dev_port_btn, LV_ALIGN_TOP_MID, 0, y);
+    dev_port_btn = make_button(s, "端口 5555", 148, 48, port_clicked);
+    lv_obj_align(dev_port_btn, LV_ALIGN_TOP_MID, -78, y1);
     dev_port_lbl = lv_obj_get_child(dev_port_btn, 0);
-    y += 52;
+    dev_connect_btn = make_button(s, "连接", 148, 48, connect_clicked,
+                                  nullptr, &body_font, &dev_connect_lbl);
+    lv_obj_align(dev_connect_btn, LV_ALIGN_TOP_MID, 78, y1);
+  } else {
+    dev_connect_btn = make_button(s, "连接", 210, 48, connect_clicked,
+                                  nullptr, &body_font, &dev_connect_lbl);
+    lv_obj_align(dev_connect_btn, LV_ALIGN_TOP_MID, 0, y1);
   }
-  dev_connect_btn = make_button(s, "连接", 210, 48, connect_clicked, nullptr,
-                                &body_font, &dev_connect_lbl);
-  lv_obj_align(dev_connect_btn, LV_ALIGN_TOP_MID, 0, y);
-  y += 52;
-  dev_shell_btn = make_button(s, "Shell", 210, 48, shell_clicked);
-  lv_obj_align(dev_shell_btn, LV_ALIGN_TOP_MID, 0, y);
-  y += 52;
-  dev_actions_btn = make_button(s, "快捷操作", 210, 48, actions_clicked);
-  lv_obj_align(dev_actions_btn, LV_ALIGN_TOP_MID, 0, y);
-  y += 52;
+  dev_shell_btn = make_button(s, "Shell", 148, 48, shell_clicked);
+  lv_obj_align(dev_shell_btn, LV_ALIGN_TOP_MID, -78, y2);
+  dev_actions_btn = make_button(s, "快捷操作", 148, 48, actions_clicked);
+  lv_obj_align(dev_actions_btn, LV_ALIGN_TOP_MID, 78, y2);
+  dev_files_btn = make_button(s, "文件传输", 210, 48, files_clicked);
+  lv_obj_align(dev_files_btn, LV_ALIGN_TOP_MID, 0, y3);
   auto *back = make_button(s, "返回", 210, 48, back_clicked);
-  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, y);
+  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, y4);
   replace(s);
   update_device_screen();
 }
@@ -1556,6 +1646,526 @@ static void update_setting_screen() {
   }
 }
 
+// ---------- Files / sync transfer screens ----------
+static std::string format_bytes(uint64_t v) {
+  char buf[32];
+  if (v < 1024)
+    snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)v);
+  else if (v < 1024ull * 1024)
+    snprintf(buf, sizeof(buf), "%.1f KB", double(v) / 1024.0);
+  else if (v < 1024ull * 1024 * 1024)
+    snprintf(buf, sizeof(buf), "%.1f MB", double(v) / (1024.0 * 1024.0));
+  else
+    snprintf(buf, sizeof(buf), "%.2f GB",
+             double(v) / (1024.0 * 1024.0 * 1024.0));
+  return buf;
+}
+static void set_files_status(const std::string &text, uint32_t color) {
+  if (text == files_status_text && color == files_status_color &&
+      files_status_lbl)
+    return;
+  files_status_text = text;
+  files_status_color = color;
+  if (files_status_lbl) {
+    lv_obj_set_style_text_color(files_status_lbl, lv_color_hex(color), 0);
+    lv_label_set_text(files_status_lbl, text.c_str());
+  }
+}
+static void files_refresh_tf(bool force_free) {
+  StorageState ts = storage_state();
+  if (ts == files_tf_state && !force_free)
+    return;
+  files_tf_state = ts;
+  if (ts == StorageState::Mounted) {
+    files_free_bytes = storage_free_bytes();
+    files_free_valid = true;
+  } else {
+    files_free_valid = false;
+  }
+  std::string text = std::string("TF 卡：") + storage_status_text();
+  if (ts == StorageState::Mounted && files_free_valid)
+    text += " · 剩余 " + format_bytes(files_free_bytes);
+  else if (ts == StorageState::Error && storage_error()[0])
+    text += " · " + std::string(storage_error());
+  uint32_t col = COL_MUTED;
+  if (ts == StorageState::Mounted)
+    col = COL_SUCCESS;
+  else if (ts == StorageState::Error)
+    col = COL_ERR;
+  if (text != files_tf_text || !files_tf_lbl) {
+    files_tf_text = text;
+    if (files_tf_lbl) {
+      lv_obj_set_style_text_color(files_tf_lbl, lv_color_hex(col), 0);
+      lv_label_set_text(files_tf_lbl, text.c_str());
+    }
+  }
+}
+
+// Character keypad for remote filenames.
+static void name_update_input() {
+  if (!name_input_lbl)
+    return;
+  lv_obj_set_style_text_color(name_input_lbl, lv_color_white(), 0);
+  lv_label_set_text(name_input_lbl,
+                    name_input.empty() ? "_" : name_input.c_str());
+  lv_obj_t *box = lv_obj_get_parent(name_input_lbl);
+  if (box) {
+    lv_obj_update_layout(box);
+    lv_obj_scroll_to_y(box, 9999, LV_ANIM_OFF);
+  }
+}
+static void name_key_cb(lv_event_t *e);
+static void name_build_keys() {
+  if (!name_grid)
+    return;
+  lv_obj_clean(name_grid);
+  lv_obj_set_height(name_grid, name_symbols ? 100 : 204);
+  auto add_key = [&](const char *label, intptr_t val, const lv_font_t *font) {
+    make_button(name_grid, label, 50, 48, name_key_cb,
+                reinterpret_cast<void *>(val), font);
+  };
+  if (!name_symbols) {
+    const char *rows[4] = {"abcdefg", "hijklmn", "opqrstu", "vwxyz"};
+    for (int r = 0; r < 4; ++r) {
+      for (const char *p = rows[r]; *p; ++p) {
+        char c = name_shift ? char(*p - 'a' + 'A') : *p;
+        char label[2] = {c, 0};
+        add_key(label, intptr_t((unsigned char)c), &subtitle_font);
+      }
+    }
+    add_key(name_shift ? "小写" : "大写", -4, &small_font);
+    add_key("删除", -1, &small_font);
+  } else {
+    const char *rows[2] = {"1234567", "890._-"};
+    for (int r = 0; r < 2; ++r) {
+      for (const char *p = rows[r]; *p; ++p) {
+        char label[2] = {*p, 0};
+        add_key(label, intptr_t((unsigned char)*p), &subtitle_font);
+      }
+    }
+    add_key("删除", -1, &small_font);
+  }
+}
+static void name_confirm() {
+  std::string clean;
+  if (!adb::sanitize_sync_name(name_input, clean)) {
+    if (name_input_lbl) {
+      lv_obj_set_style_text_color(name_input_lbl, lv_color_hex(COL_ERR), 0);
+      lv_label_set_text(name_input_lbl, "文件名无效");
+    }
+    return;
+  }
+  FileRequest req;
+  req.kind = FileKind::Pull;
+  req.remote_name = clean;
+  req.local_name = clean;
+  if (!manager->submit_file(req)) {
+    if (name_input_lbl) {
+      lv_obj_set_style_text_color(name_input_lbl, lv_color_hex(COL_ERR), 0);
+      lv_label_set_text(name_input_lbl, "提交失败（未连接/忙碌/无卡）");
+    }
+    return;
+  }
+  close_name_pad();
+  update_files_screen();
+}
+static void name_key_cb(lv_event_t *e) {
+  intptr_t v = reinterpret_cast<intptr_t>(lv_event_get_user_data(e));
+  if (!name_pad)
+    return;
+  if (v > 0 && v < 127) {
+    if (name_input.size() < 64)
+      name_input.push_back(char(v));
+  } else if (v == -1) {
+    if (!name_input.empty())
+      name_input.pop_back();
+  } else if (v == -4) {
+    name_shift = !name_shift;
+    name_build_keys();
+  } else if (v == -2) {
+    name_confirm();
+    return;
+  } else if (v == -3) {
+    close_name_pad();
+    return;
+  }
+  name_update_input();
+}
+static void name_pad_bg_cb(lv_event_t *e) {
+  if (lv_event_get_target(e) == name_pad)
+    close_name_pad();
+}
+static void name_mode_cb(lv_event_t *) {
+  if (!name_pad)
+    return;
+  name_symbols = !name_symbols;
+  name_build_keys();
+  if (name_mode_lbl)
+    lv_label_set_text(name_mode_lbl, name_symbols ? "abc" : "123");
+}
+static void open_name_pad() {
+  close_overlays();
+  name_pad = lv_obj_create(lv_screen_active());
+  lv_obj_set_size(name_pad, 480, 480);
+  lv_obj_align(name_pad, LV_ALIGN_CENTER, 0, 0);
+  lv_obj_set_style_bg_color(name_pad, lv_color_black(), 0);
+  lv_obj_set_style_bg_opa(name_pad, 235, 0);
+  lv_obj_set_style_border_width(name_pad, 0, 0);
+  lv_obj_set_style_radius(name_pad, 0, 0);
+  lv_obj_set_style_pad_all(name_pad, 0, 0);
+  lv_obj_remove_flag(name_pad, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(name_pad, name_pad_bg_cb, LV_EVENT_CLICKED, nullptr);
+  make_label(name_pad, "输入远端文件名", &body_font, 0xffffff, 240, 16);
+  make_text_box(name_pad, 270, 44, 42, &name_input_lbl, &subtitle_font,
+                0xffffff, 258, "_");
+  name_grid = lv_obj_create(name_pad);
+  lv_obj_set_size(name_grid, 374, 204);
+  lv_obj_align(name_grid, LV_ALIGN_TOP_MID, 0, 94);
+  lv_obj_set_style_bg_opa(name_grid, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(name_grid, 0, 0);
+  lv_obj_set_style_pad_all(name_grid, 0, 0);
+  lv_obj_set_style_pad_row(name_grid, 4, 0);
+  lv_obj_set_style_pad_column(name_grid, 4, 0);
+  lv_obj_set_flex_flow(name_grid, LV_FLEX_FLOW_ROW_WRAP);
+  lv_obj_remove_flag(name_grid, LV_OBJ_FLAG_SCROLLABLE);
+  auto *bottom = lv_obj_create(name_pad);
+  lv_obj_set_size(bottom, 320, 48);
+  lv_obj_align(bottom, LV_ALIGN_TOP_MID, 0, 308);
+  lv_obj_set_style_bg_opa(bottom, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(bottom, 0, 0);
+  lv_obj_set_style_pad_all(bottom, 0, 0);
+  lv_obj_set_style_pad_column(bottom, 8, 0);
+  lv_obj_set_flex_flow(bottom, LV_FLEX_FLOW_ROW);
+  lv_obj_remove_flag(bottom, LV_OBJ_FLAG_SCROLLABLE);
+  make_button(bottom, "123", 96, 48, name_mode_cb, nullptr, nullptr,
+              &name_mode_lbl);
+  make_button(bottom, "确认", 100, 48, name_key_cb,
+              reinterpret_cast<void *>(intptr_t(-2)));
+  make_button(bottom, "取消", 100, 48, name_key_cb,
+              reinterpret_cast<void *>(intptr_t(-3)));
+  name_build_keys();
+  name_update_input();
+}
+
+static void files_pull_clicked(lv_event_t *);
+static void files_push_clicked(lv_event_t *);
+static void files_cancel_clicked(lv_event_t *);
+static void files_back_clicked(lv_event_t *);
+static void update_files_screen() {
+  if (current_screen != Screen::Files)
+    return;
+  auto devices = manager->snapshot();
+  const Device *d = find_device(devices, current_id);
+  if (!d) {
+    show_list();
+    return;
+  }
+  files_refresh_tf(false);
+  bool mounted = storage_mounted();
+  bool connected = d->state == DeviceState::connected;
+  auto st = manager->file_status();
+  if (st.busy) {
+    if (!files_busy_cached) {
+      files_busy_cached = true;
+      files_cancelling = false;
+      set_files_status(st.kind == FileKind::Pull ? "正在从手机拉取..."
+                                                 : "正在推送到手机...",
+                       COL_WARN);
+    }
+    if (files_cancelling)
+      set_files_status("正在取消...", COL_WARN);
+  } else {
+    files_busy_cached = false;
+    if (st.done && st.seq != 0 && st.seq != files_seen_seq) {
+      auto fv = manager->file_view();
+      files_seen_seq = st.seq;
+      files_cancelling = false;
+      if (fv.failed) {
+        std::string e = fv.error.empty() ? "传输失败" : fv.error;
+        if (fv.cancelled)
+          set_files_status(e == "已取消" ? e : ("已取消: " + e), COL_WARN);
+        else
+          set_files_status("失败: " + e, COL_ERR);
+      } else {
+        set_files_status(fv.message.empty() ? "传输完成" : fv.message,
+                         COL_SUCCESS);
+      }
+      files_refresh_tf(true);
+    }
+  }
+  int pct = 0;
+  if (st.bytes_total > 0)
+    pct = int((st.bytes * 100) / st.bytes_total);
+  if (pct > 100)
+    pct = 100;
+  if (files_bar)
+    lv_bar_set_value(files_bar, pct, LV_ANIM_OFF);
+  std::string pt;
+  if (st.seq == 0)
+    pt = "—";
+  else {
+    pt = "已传 " + format_bytes(st.bytes);
+    if (st.bytes_total > 0)
+      pt += " / " + format_bytes(st.bytes_total) + " (" +
+            std::to_string(pct) + "%)";
+  }
+  if (pt != files_prog_text) {
+    files_prog_text = pt;
+    if (files_prog_lbl)
+      lv_label_set_text(files_prog_lbl, pt.c_str());
+  }
+  bool busy = st.busy;
+  bool can_start = mounted && connected && !busy;
+  if (files_pull_btn) {
+    if (can_start)
+      lv_obj_remove_state(files_pull_btn, LV_STATE_DISABLED);
+    else
+      lv_obj_add_state(files_pull_btn, LV_STATE_DISABLED);
+  }
+  if (files_push_btn) {
+    if (can_start)
+      lv_obj_remove_state(files_push_btn, LV_STATE_DISABLED);
+    else
+      lv_obj_add_state(files_push_btn, LV_STATE_DISABLED);
+  }
+  if (files_cancel_btn) {
+    if (busy && !files_cancelling)
+      lv_obj_remove_state(files_cancel_btn, LV_STATE_DISABLED);
+    else
+      lv_obj_add_state(files_cancel_btn, LV_STATE_DISABLED);
+  }
+  if (files_cancel_lbl)
+    lv_label_set_text(files_cancel_lbl,
+                      files_cancelling ? "取消中..." : "取消传输");
+  if (files_back_btn) {
+    if (busy)
+      lv_obj_add_state(files_back_btn, LV_STATE_DISABLED);
+    else
+      lv_obj_remove_state(files_back_btn, LV_STATE_DISABLED);
+  }
+}
+static void files_pull_clicked(lv_event_t *) {
+  if (!storage_mounted()) {
+    set_files_status("未检测到 TF 卡，无法拉取", COL_ERR);
+    return;
+  }
+  auto devices = manager->snapshot();
+  const Device *d = find_device(devices, current_id);
+  if (!d || d->state != DeviceState::connected) {
+    set_files_status("设备未连接", COL_ERR);
+    return;
+  }
+  if (manager->file_status().busy)
+    return;
+  open_name_pad();
+}
+static void files_push_clicked(lv_event_t *) {
+  if (!storage_mounted()) {
+    set_files_status("未检测到 TF 卡，无法推送", COL_ERR);
+    return;
+  }
+  auto devices = manager->snapshot();
+  const Device *d = find_device(devices, current_id);
+  if (!d || d->state != DeviceState::connected) {
+    set_files_status("设备未连接", COL_ERR);
+    return;
+  }
+  if (manager->file_status().busy)
+    return;
+  show_push_list(current_id);
+}
+static void files_cancel_clicked(lv_event_t *) {
+  if (!manager->file_status().busy)
+    return;
+  manager->cancel_file();
+  files_cancelling = true;
+  set_files_status("正在取消...", COL_WARN);
+  update_files_screen();
+}
+static void files_back_clicked(lv_event_t *) {
+  if (manager->file_status().busy)
+    return;
+  show_device(current_id);
+}
+static void show_files(int id) {
+  close_overlays();
+  current_screen = Screen::Files;
+  current_id = id;
+  reset_screen_refs();
+  files_seen_seq = 0;
+  files_busy_cached = false;
+  files_cancelling = false;
+  files_tf_state = StorageState::NotStarted;
+  files_free_valid = false;
+  files_status_text.clear();
+  files_tf_text.clear();
+  files_prog_text.clear();
+  auto devices = manager->snapshot();
+  if (!find_device(devices, id)) {
+    show_list();
+    return;
+  }
+  auto *s = make_screen();
+  make_label(s, "文件传输", &subtitle_font, 0xffffff, 240, 14);
+  files_tf_lbl = make_label(s, "TF 卡：...", &small_font, COL_MUTED, 300, 40);
+  files_bar = lv_bar_create(s);
+  lv_obj_set_size(files_bar, 260, 14);
+  lv_obj_align(files_bar, LV_ALIGN_TOP_MID, 0, 68);
+  lv_bar_set_range(files_bar, 0, 100);
+  lv_bar_set_value(files_bar, 0, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(files_bar, lv_color_hex(COL_CARD), LV_PART_MAIN);
+  lv_obj_set_style_bg_color(files_bar, lv_color_hex(COL_PRIMARY),
+                            LV_PART_INDICATOR);
+  files_prog_lbl = make_label(s, "—", &small_font, COL_MUTED, 300, 88);
+  make_text_box(s, 320, 110, 112, &files_status_lbl, &body_font, COL_MUTED, 310,
+                "");
+  files_pull_btn = make_button(s, "从手机拉取", 148, 48, files_pull_clicked);
+  lv_obj_align(files_pull_btn, LV_ALIGN_TOP_MID, -78, 232);
+  files_push_btn = make_button(s, "推送到手机", 148, 48, files_push_clicked);
+  lv_obj_align(files_push_btn, LV_ALIGN_TOP_MID, 78, 232);
+  files_cancel_btn = make_button(s, "取消传输", 160, 48, files_cancel_clicked,
+                                 nullptr, &body_font, &files_cancel_lbl);
+  lv_obj_align(files_cancel_btn, LV_ALIGN_TOP_MID, 0, 288);
+  files_back_btn = make_button(s, "返回", 160, 48, files_back_clicked);
+  lv_obj_align(files_back_btn, LV_ALIGN_TOP_MID, 0, 344);
+  replace(s);
+  files_refresh_tf(true);
+  bool mounted = storage_mounted();
+  set_files_status(mounted ? "选择操作" : "未检测到 TF 卡，无法传输",
+                   mounted ? COL_MUTED : COL_ERR);
+  update_files_screen();
+}
+
+// Local file list for push (bounded 8-slot virtual list).
+static void push_recycle_rows() {
+  if (!push_list)
+    return;
+  int total = int(push_items.size());
+  int scroll_y = lv_obj_get_scroll_y(push_list);
+  if (scroll_y < 0)
+    scroll_y = 0;
+  int first = total > 0 ? scroll_y / kPushRowH : 0;
+  if (first > 0 && first > total - 1)
+    first = total - 1;
+  for (int s = 0; s < kPushRowSlots; ++s) {
+    auto *btn = push_rows[s];
+    if (!btn)
+      continue;
+    int idx = first + s;
+    if (total > 0 && idx < total) {
+      push_row_idx[s] = idx;
+      lv_obj_set_pos(btn, 0, idx * kPushRowH);
+      lv_obj_remove_flag(btn, LV_OBJ_FLAG_HIDDEN);
+      if (push_row_lbls[s]) {
+        const auto &f = push_items[size_t(idx)];
+        std::string text = f.name + "\n" + format_bytes(f.size);
+        lv_label_set_text(push_row_lbls[s], text.c_str());
+      }
+    } else {
+      push_row_idx[s] = -1;
+      lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+}
+static void push_scroll_cb(lv_event_t *) { push_recycle_rows(); }
+static void push_item_clicked(lv_event_t *e) {
+  lv_obj_t *btn = lv_event_get_target_obj(e);
+  int slot = int(reinterpret_cast<intptr_t>(lv_obj_get_user_data(btn)));
+  if (slot < 0 || slot >= kPushRowSlots)
+    return;
+  int idx = push_row_idx[slot];
+  if (idx < 0 || size_t(idx) >= push_items.size())
+    return;
+  FileRequest req;
+  req.kind = FileKind::Push;
+  req.local_name = push_items[size_t(idx)].name;
+  req.remote_name = req.local_name;
+  if (!manager->submit_file(req)) {
+    if (push_sub) {
+      lv_obj_set_style_text_color(push_sub, lv_color_hex(COL_ERR), 0);
+      lv_label_set_text(push_sub, "无法推送（未连接/忙碌/文件名无效）");
+    }
+    return;
+  }
+  show_files(current_id);
+}
+static void push_back_clicked(lv_event_t *) { show_files(current_id); }
+static void show_push_list(int id) {
+  close_overlays();
+  current_screen = Screen::PushList;
+  current_id = id;
+  reset_screen_refs();
+  auto devices = manager->snapshot();
+  if (!find_device(devices, id)) {
+    show_list();
+    return;
+  }
+  bool mounted = storage_mounted();
+  push_items = storage_list("/sdcard");
+  auto *s = make_screen();
+  make_label(s, "选择本地文件", &subtitle_font, 0xffffff, 260, 24);
+  std::string sub;
+  uint32_t sub_col = COL_MUTED;
+  if (!mounted) {
+    sub = "未检测到 TF 卡";
+    if (storage_error()[0])
+      sub += " · " + std::string(storage_error());
+    sub_col = COL_ERR;
+  } else {
+    sub = "TF 卡 · 共 " + std::to_string(push_items.size()) + " 个文件";
+  }
+  push_sub = make_label(s, sub.c_str(), &small_font, sub_col, 320, 52);
+  push_list = lv_obj_create(s);
+  lv_obj_set_size(push_list, 300, 256);
+  lv_obj_align(push_list, LV_ALIGN_TOP_MID, 0, 94);
+  lv_obj_set_style_bg_opa(push_list, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(push_list, 0, 0);
+  lv_obj_set_style_pad_all(push_list, 0, 0);
+  lv_obj_set_scroll_dir(push_list, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(push_list, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_add_flag(push_list, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(push_list, push_scroll_cb, LV_EVENT_SCROLL, nullptr);
+  push_spacer = lv_obj_create(push_list);
+  lv_obj_set_size(push_spacer, 1, 0);
+  lv_obj_set_style_bg_opa(push_spacer, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(push_spacer, 0, 0);
+  lv_obj_set_style_pad_all(push_spacer, 0, 0);
+  lv_obj_remove_flag(push_spacer, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(push_spacer, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_pos(push_spacer, 0, 0);
+  for (int i = 0; i < kPushRowSlots; ++i) {
+    auto *btn = make_button(push_list, "", 300, kPushRowBtnH, push_item_clicked,
+                            nullptr, &small_font, nullptr, true);
+    lv_obj_set_user_data(btn, reinterpret_cast<void *>(intptr_t(i)));
+    lv_obj_set_pos(btn, 0, i * kPushRowH);
+    lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+    push_rows[i] = btn;
+    push_row_lbls[i] = lv_obj_get_child(btn, 0);
+    push_row_idx[i] = -1;
+  }
+  push_empty = make_flex_label(push_list, "", &body_font, COL_MUTED, 290);
+  lv_obj_align(push_empty, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_add_flag(push_empty, LV_OBJ_FLAG_HIDDEN);
+  auto *back = make_button(s, "返回", 150, 48, push_back_clicked);
+  lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 406);
+  replace(s);
+  int total = int(push_items.size());
+  if (push_spacer)
+    lv_obj_set_height(push_spacer, total > 0 ? total * kPushRowH : 0);
+  if (push_empty) {
+    if (total == 0) {
+      lv_label_set_text(push_empty, mounted ? "(无文件)" : "未检测到 TF 卡");
+      lv_obj_remove_flag(push_empty, LV_OBJ_FLAG_HIDDEN);
+    } else {
+      lv_obj_add_flag(push_empty, LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+  if (push_list) {
+    lv_obj_update_layout(push_list);
+    push_recycle_rows();
+  }
+}
+
 // ---------- Shell screen ----------
 static void update_shell_screen();
 static void preset_clicked(lv_event_t *e) {
@@ -1890,8 +2500,10 @@ static void task(void *) {
         update_packages_screen();
       } else if (current_screen == Screen::Package) {
         update_package_screen();
-      } else {
+      } else if (current_screen == Screen::Setting) {
         update_setting_screen();
+      } else if (current_screen == Screen::Files) {
+        update_files_screen();
       }
     }
     lv_timer_handler();

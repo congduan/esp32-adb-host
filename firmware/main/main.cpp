@@ -7,6 +7,7 @@
 #include "key_store.h"
 #include "pairing_manager.h"
 #include "nvs_flash.h"
+#include "storage.h"
 #include "ui.h"
 static void usb_changed(void *ctx, bool attached) {
   auto *m = static_cast<DeviceManager *>(ctx);
@@ -22,6 +23,7 @@ extern "C" void app_main() {
     rc = nvs_flash_init();
   }
   ESP_LOGI("app", "NVS: %s", esp_err_to_name(rc));
+  storage_start();
   static KeyStore keys;
   keys.start();
   static DeviceManager manager;
