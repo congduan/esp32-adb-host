@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(esp32_adb_host)
 # Override ESP-IDF's default C++ dialect for project-owned components.
-foreach(component adb_core adb_usb adb_wifi board ui main)
+foreach(component adb_core adb_usb adb_wifi board ui storage main)
     idf_component_get_property(component_lib ${component} COMPONENT_LIB)
     target_compile_options(${component_lib} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-std=gnu++17>")
 endforeach()
