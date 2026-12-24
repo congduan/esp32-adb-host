@@ -150,6 +150,7 @@ static lv_obj_t *shell_dev_lbl = nullptr;
 static lv_obj_t *shell_out_cont = nullptr;
 static lv_obj_t *shell_out_lbl = nullptr;
 static lv_obj_t *shell_status = nullptr;
+static std::string shell_status_text;
 static std::vector<lv_obj_t *> preset_btns;
 static std::string shell_log;
 static uint32_t shell_last_seq = 0;
@@ -427,6 +428,7 @@ static void reset_screen_refs() {
   dev_info_box = nullptr;
   shell_title = shell_dev_lbl = shell_out_cont = shell_out_lbl = nullptr;
   shell_status = nullptr;
+  shell_status_text.clear();
   preset_btns.clear();
   pair_qr = pair_pwd = pair_status = nullptr;
   pair_shown_payload.clear();
@@ -1025,9 +1027,28 @@ static std::string action_error_text(const ActionView &av) {
     }
     return e;
   }
-  if (e.empty())
-    return kExitUnknownText;
-  return e + "（" + kExitUnknownText + "）";
+  // Transport errors, timeouts and disconnects also leave exit_known false;
+  // never append a shell_v2 conclusion to those errors.
+  return e.empty() ? "操作失败" : e;
+}
+// Plain "shell:" merges stderr into stdout and gives no exit status. Include a
+// bounded excerpt of device output so an error message is not swallowed.
+static std::string action_unknown_text(const ActionView &av,
+                                       const char *neutral) {
+  static constexpr size_t kMaxExcerpt = 120;
+  std::string text = neutral;
+  std::string excerpt;
+  for (unsigned char c : av.text) {
+    if (excerpt.size() >= kMaxExcerpt)
+      break;
+    excerpt.push_back(c == '\r' || c == '\n' ? ' ' : static_cast<char>(c));
+  }
+  while (!excerpt.empty() &&
+         (static_cast<unsigned char>(excerpt.back()) & 0xC0) == 0x80)
+    excerpt.pop_back();
+  if (!excerpt.empty())
+    text += "：" + excerpt;
+  return text;
 }
 static void act_info_clicked(lv_event_t *) { show_device_info(current_id); }
 static void act_packages_clicked(lv_event_t *) { show_packages(current_id); }
@@ -1483,11 +1504,12 @@ static void update_package_screen() {
         if (av.failed) {
           text = "失败: " + action_error_text(av);
           col = COL_ERR;
-        } else {
-          text = av.exit_known
-                     ? ("已停止 (exit=" + std::to_string(av.exit_code) + ")")
-                     : std::string("已停止（退出码未知）");
+        } else if (av.exit_known) {
+          text = "已停止 (exit=" + std::to_string(av.exit_code) + ")";
           col = COL_SUCCESS;
+        } else {
+          text = action_unknown_text(av, "命令已发送（退出码未知）");
+          col = COL_WARN;
         }
         lv_obj_set_style_text_color(pd_status, lv_color_hex(col), 0);
         lv_label_set_text(pd_status, text.c_str());
@@ -1631,7 +1653,7 @@ static void update_setting_screen() {
             lv_obj_set_style_text_color(set_status, lv_color_hex(COL_ERR), 0);
             lv_label_set_text(set_status, text.c_str());
           }
-        } else {
+        } else if (av.exit_known) {
           set_current_value = set_pending_value;
           if (set_value) {
             std::string text = "当前值: " + set_current_value;
@@ -1639,11 +1661,20 @@ static void update_setting_screen() {
           }
           if (set_status) {
             std::string text =
-                av.exit_known
-                    ? ("修改成功 (exit=" + std::to_string(av.exit_code) + ")")
-                    : std::string("修改成功（退出码未知）");
+                "修改成功 (exit=" + std::to_string(av.exit_code) + ")";
             lv_obj_set_style_text_color(set_status, lv_color_hex(COL_SUCCESS),
                                         0);
+            lv_label_set_text(set_status, text.c_str());
+          }
+        } else {
+          // Plain shell gives no exit status: keep the cached value and ask
+          // the user to re-read instead of claiming success.
+          if (set_value)
+            lv_label_set_text(set_value, "当前值: 待确认（请重新读取）");
+          if (set_status) {
+            std::string text =
+                action_unknown_text(av, "命令已发送（退出码未知，请重新读取）");
+            lv_obj_set_style_text_color(set_status, lv_color_hex(COL_WARN), 0);
             lv_label_set_text(set_status, text.c_str());
           }
         }
@@ -1654,17 +1685,24 @@ static void update_setting_screen() {
             lv_obj_set_style_text_color(set_status, lv_color_hex(COL_ERR), 0);
             lv_label_set_text(set_status, text.c_str());
           }
-        } else {
+        } else if (av.exit_known) {
           set_current_value = "(已删除)";
           if (set_value)
             lv_label_set_text(set_value, "当前值: (已删除)");
           if (set_status) {
             std::string text =
-                av.exit_known
-                    ? ("已删除 (exit=" + std::to_string(av.exit_code) + ")")
-                    : std::string("已删除（退出码未知）");
+                "已删除 (exit=" + std::to_string(av.exit_code) + ")";
             lv_obj_set_style_text_color(set_status, lv_color_hex(COL_SUCCESS),
                                         0);
+            lv_label_set_text(set_status, text.c_str());
+          }
+        } else {
+          if (set_value)
+            lv_label_set_text(set_value, "当前值: 待确认（请重新读取）");
+          if (set_status) {
+            std::string text =
+                action_unknown_text(av, "命令已发送（退出码未知，请重新读取）");
+            lv_obj_set_style_text_color(set_status, lv_color_hex(COL_WARN), 0);
             lv_label_set_text(set_status, text.c_str());
           }
         }
@@ -2417,16 +2455,18 @@ static void update_shell_screen() {
     }
   }
   if (shell_status) {
+    std::string s;
     if (st.busy)
-      lv_label_set_text(shell_status, "执行中...");
+      s = "执行中...";
     else if (st.seq == 0)
-      lv_label_set_text(shell_status, "就绪");
+      s = "就绪";
     else if (st.failed)
-      lv_label_set_text(shell_status, "失败");
-    else {
-      std::string s = st.exit_known
-                          ? ("完成 exit=" + std::to_string(st.exit_code))
-                          : "完成（退出码未知）";
+      s = "失败";
+    else
+      s = st.exit_known ? ("完成 exit=" + std::to_string(st.exit_code))
+                        : "完成（退出码未知）";
+    if (s != shell_status_text) {
+      shell_status_text = s;
       lv_label_set_text(shell_status, s.c_str());
     }
   }

@@ -206,7 +206,7 @@ static void task(void *arg) {
           }
           if (!v.error.empty())
             printf("error: %s\n", v.error.c_str());
-          if (v.exit_known)
+          else if (v.exit_known)
             printf("exit=%d\n", v.exit_code);
           else
             puts("exit unknown (device does not support shell_v2)");
