@@ -36,8 +36,8 @@
 - ✅ SPAKE2 配对协议层（M3a：`ed25519_group`/`spake2`/`pairing_auth`/`pairing_connection` 移植，AES-128-GCM、HKDF、主机测试全绿；TLS exporter 64B 由调用方传入，M3b 接 TLS 1.3 `"adb-label"`）
 - ✅ mDNS 浏览器（M3a：`_adb-tls-pairing._tcp` 匹配 `S`/`adb-*`，`_adb-tls-connect._tcp` 发现结果以 `wifi_tls` 加入设备列表）
 - ✅ TLS 连接（客户端自签证书、TLS 1.3 exporter）→ SPAKE2 配对端到端 → CNXN/AUTH → shell（M3b：软件/构建通过，真机待验证）
-- ⬜ USB-OTG host 传输完整接入（bulk 收发 + AUTH）——需外部 5V VBUS 与真机验证
-- ⬜ 首次授权提示 UI（公钥 NVS 持久化已在 M2 完成）
+- ⬜ USB-OTG host 传输完整接入（bulk 收发 + AUTH）——需外部 5V VBUS 与真机验证 ⏳待真机
+- ✅ 首次授权提示 UI（公钥 NVS 持久化已在 M2 完成；M3c：授权等待窗口 + 可取消 + 指纹提示页，软件/构建通过，真机待验证）
 
 M3b 配置、接线与验证边界见 [M3b 实现说明](docs/m3b-notes.md)。
 

@@ -8,6 +8,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- ADB authorization no longer resends the public key forever after the phone
+  rejects it; a repeated `AUTH_TOKEN` after `AUTH_RSAPUBLICKEY` now fails with
+  an authorization-denied error.
 - File transfer state is reset on disconnect and when re-entering the Files
   page; sync SEND sends `S_IFREG | perm` and rejects non-regular modes;
   early pull cancellation aborts the sink; `storage_error()` is race-free and
@@ -35,6 +38,16 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- First-time ADB authorization prompt UI (M3): `AdbConnection::connect()` now
+  accepts an authorization wait window (`kAuthWaitMs`, default 60 s) started
+  after `AUTH_RSAPUBLICKEY`, emits `AwaitingAuthorization`, reports distinct
+  authorization timeout/denied/cancel errors, and supports cancellation during
+  the wait via sliced reads; DeviceManager exposes a lightweight `AuthPrompt`
+  status (`auth_prompt()`), cancels promptly on `disconnect()` and preserves a
+  disconnected "已取消等待授权" state; UI adds `Screen::AuthPrompt` with device
+  name, wrapped host-key fingerprint, guidance, countdown and cancel/back
+  button; host `connection_tests` cover delayed consent, timeout, denial and
+  cancellation (software/firmware build passed, hardware validation pending).
 - Sync v1 file transfer layer in `adb_core`: streaming `push`/`pull` state
   machines (`SEND`/`DATA`/`DONE`/`OKAY`/`FAIL`, `RECV`, `STAT` 16-byte reply),
   incremental `SyncChannel` IO abstraction, `AdbConnection` stream adapter,
