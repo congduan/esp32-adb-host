@@ -16,6 +16,7 @@
  */
 #pragma once
 #include "adb_crypto.h"
+#include "adb_features.h"
 #include "adb_transport.h"
 #include <chrono>
 #include <deque>
@@ -36,6 +37,7 @@ class AdbConnection {
   Crypto &key;
   uint32_t local = 0, remote = 0, maxdata = 4096;
   bool ready = false, stream = false;
+  BannerInfo device_banner; // worker-only, populated from the device A_CNXN
   std::deque<Bytes> incoming;
   size_t queued_bytes = 0;
   HandshakeCallback event_cb = nullptr;
@@ -74,6 +76,15 @@ public:
   bool is_ready() const { return ready; }
   bool awaiting_authorization() const { return awaiting_auth; }
   int auth_wait_remaining_ms() const;
+  // Device capabilities from the last A_CNXN banner; only accessed by the
+  // worker thread that owns the connection.
+  const BannerInfo &device_info() const { return device_banner; }
+  bool device_has_feature(const char *name) const {
+    return has_feature(device_banner, name);
+  }
+  bool device_shell_v2() const {
+    return device_has_feature(kFeatureShellV2);
+  }
   void open_stream(const std::string &, int timeout_ms = 5000);
   void write_stream(const Bytes &, int timeout_ms = 5000);
   Bytes read_stream(int timeout_ms = 5000);
@@ -83,6 +94,8 @@ public:
 struct ShellResult {
   std::string stdout_text, stderr_text;
   int exit_code = -1;
+  // False in plain "shell:" mode where the device sends no exit frame.
+  bool exit_known = false;
 };
 ShellResult run_shell(AdbConnection &, const std::string &,
                       int timeout_ms = 10000);

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 #include "adb_connection.h"
+#include "adb_features.h"
 #include "shell_protocol.h"
 #include <algorithm>
 #include <stdexcept>
@@ -120,6 +121,7 @@ void AdbConnection::connect(int ms, int auth_ms) {
   ready = stream = false;
   awaiting_auth = false;
   auth_slice = false;
+  device_banner = BannerInfo{};
   incoming.clear();
   queued_bytes = 0;
   struct ConnectGuard {
@@ -141,7 +143,7 @@ void AdbConnection::connect(int ms, int auth_ms) {
   } guard{awaiting_auth, auth_slice, ready, stream, t};
   if (!t.open())
     throw std::runtime_error("ADB open failed");
-  std::string banner = "host::features=shell_v2;";
+  std::string banner = host_banner();
   Bytes b(banner.begin(), banner.end());
   b.push_back(0);
   send({A_CNXN, VERSION, 4096, b});
@@ -183,6 +185,8 @@ void AdbConnection::connect(int ms, int auth_ms) {
             "ADB authorization cancelled: 已取消等待授权");
       }
       maxdata = std::min<uint32_t>(p.arg1, 4096);
+      auto nul = std::find(p.data.begin(), p.data.end(), 0);
+      device_banner = parse_banner(std::string(p.data.begin(), nul));
       awaiting_auth = false;
       auth_slice = false;
       ready = true;
@@ -229,6 +233,7 @@ void AdbConnection::disconnect() {
   stream = false;
   awaiting_auth = false;
   auth_slice = false;
+  device_banner = BannerInfo{};
   incoming.clear();
   queued_bytes = 0;
   t.close();
@@ -328,29 +333,41 @@ ShellResult run_shell(AdbConnection &c, const std::string &cmd, int ms) {
       throw std::runtime_error("shell timeout");
     return int(n);
   };
-  c.open_stream("shell,v2,raw:" + cmd, remaining());
+  // AOSP commandline.cpp only uses raw shell type and the shell v2 service
+  // when the device advertises shell_v2; otherwise it falls back to "shell:".
+  const bool v2 = c.device_shell_v2();
+  c.open_stream((v2 ? "shell,v2,raw:" : "shell:") + cmd, remaining());
   ShellResult out;
   try {
     Bytes pending;
     while (c.stream_open()) {
       auto b = c.read_stream(remaining());
-      pending.insert(pending.end(), b.begin(), b.end());
-      ShellFrame f;
-      while (decode_shell(pending, f)) {
-        if (f.id == 1)
-          out.stdout_text.append(f.data.begin(), f.data.end());
-        else if (f.id == 2)
-          out.stderr_text.append(f.data.begin(), f.data.end());
-        else if (f.id == 3) {
-          if (f.data.size() != 1)
-            throw std::runtime_error("invalid exit status");
-          out.exit_code = f.data[0];
+      if (v2) {
+        pending.insert(pending.end(), b.begin(), b.end());
+        ShellFrame f;
+        while (decode_shell(pending, f)) {
+          if (f.id == 1)
+            out.stdout_text.append(f.data.begin(), f.data.end());
+          else if (f.id == 2)
+            out.stderr_text.append(f.data.begin(), f.data.end());
+          else if (f.id == 3) {
+            if (f.data.size() != 1)
+              throw std::runtime_error("invalid exit status");
+            out.exit_code = f.data[0];
+            out.exit_known = true;
+          }
         }
+        if (out.stdout_text.size() + out.stderr_text.size() > MAX_PAYLOAD)
+          throw std::runtime_error("shell output limit");
+      } else {
+        // Plain "shell:" carries raw PTY bytes: stdout and stderr are merged
+        // and no exit status is available.
+        out.stdout_text.append(b.begin(), b.end());
+        if (out.stdout_text.size() > MAX_PAYLOAD)
+          throw std::runtime_error("shell output limit");
       }
-      if (out.stdout_text.size() + out.stderr_text.size() > MAX_PAYLOAD)
-        throw std::runtime_error("shell output limit");
     }
-    if (!pending.empty() || out.exit_code < 0)
+    if (v2 && (!pending.empty() || !out.exit_known))
       throw std::runtime_error("truncated shell response");
   } catch (...) {
     if (c.stream_open()) {
