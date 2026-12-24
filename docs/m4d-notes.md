@@ -112,4 +112,4 @@ M4d 实施完成后由另一只读引擎（报告 `/home/ubuntu/esp32-adb-cad-re
 - **P2-3** USB ZLP 问题写入第 6 节接板注意项（未改 USB 驱动）。
 - **P2-4** `connection_tests.cpp` 补：`arg1=0` 拒绝、`arg1=0xffffffff` 钳位、非 v2 `arg1=2048` 保持 2048、同对象重连 64 KiB→非 v2 复位 4096、非 v2 设备 write_stream 按 4096 切片、>64 KiB 收包拒绝；`sync_tests.cpp` 补 `sync_chunk_size(1)`、`for_maxdata(0)`。
 - **P3-1/P3-2/P3-4** 行号与 `commandline.cpp` 语义说明已更正；`for_maxdata(0)` 返回 4096。
-- **未采纳/未做**：P3-3（把 `PsramScratch` 分配延后到 `stat/fopen` 之后）因改动涉及 `do_file()` 控制流、收益仅为文件不存在时省一次 64 KiB 分配，留待后续；`sync_push` 帧头与负载合并为单次 write（少一次 RTT）属性能优化，留待后续。
+- **未采纳/未做**：P3-3（把 `PsramScratch` 分配延后到 `stat/fopen` 之后）因改动涉及 `do_file()` 控制流、收益仅为文件不存在时省一次 64 KiB 分配，留待后续；`sync_push` 帧头与负载合并为单次 write（少一次 RTT）属性能优化，留待后续；P2-4 中「经真实 `AdbConnection` + `AdbSyncChannel` 的 64 KiB 端到端用例」与「`sync_pull` 收到 0 长度 `DATA(0)` 后接 `DONE`」两条测试也未补，留待后续（当前 64 KiB 新增用例走 `MemChannel`，`AdbConnection` 一侧在 `connection_tests.cpp` 覆盖）。
