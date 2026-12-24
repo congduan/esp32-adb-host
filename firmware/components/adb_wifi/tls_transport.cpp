@@ -29,6 +29,7 @@ struct TlsTransport::Impl {
   int handshake_ms;
   bool ready = false;
   bool defer_tls = false;
+  const std::atomic<bool> *cancel = nullptr;
   mbedtls_ssl_context ssl;
   mbedtls_ssl_config conf;
   mbedtls_x509_crt cert;
@@ -56,14 +57,19 @@ struct TlsTransport::Impl {
                    .count()));
   }
   void start(int ms) { deadline = Clock::now() + std::chrono::milliseconds(std::max(0, ms)); }
+  bool cancelled() const { return cancel && cancel->load(); }
   static int send(void* ctx, const unsigned char* b, size_t n) {
     auto& p = *static_cast<Impl*>(ctx);
+    if (p.cancelled()) return MBEDTLS_ERR_SSL_TIMEOUT;
     int r = p.tcp.write(b, n, p.remaining());
+    if (p.cancelled()) return MBEDTLS_ERR_SSL_TIMEOUT;
     return r > 0 ? r : r == 0 ? MBEDTLS_ERR_SSL_WANT_WRITE : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
   }
   static int recv(void* ctx, unsigned char* b, size_t n) {
     auto& p = *static_cast<Impl*>(ctx);
+    if (p.cancelled()) return MBEDTLS_ERR_SSL_TIMEOUT;
     int r = p.tcp.read(b, n, p.remaining());
+    if (p.cancelled()) return MBEDTLS_ERR_SSL_TIMEOUT;
     return r > 0 ? r : r == 0 ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_SSL_CONN_EOF;
   }
   bool check(int r) {
@@ -77,11 +83,17 @@ struct TlsTransport::Impl {
   template <class F>
   int run(F f) {
     int r;
-    do {
+    for (;;) {
+      if (cancelled()) {
+        error = "cancelled";
+        return MBEDTLS_ERR_SSL_TIMEOUT;
+      }
       r = f();
-    } while ((r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) &&
-             remaining() > 0);
-    return r;
+      if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE)
+        return r;
+      if (remaining() <= 0)
+        return r;
+    }
   }
 };
 TlsTransport::TlsTransport(std::string h, uint16_t port, std::string c, std::string k, int cm,
@@ -95,13 +107,26 @@ bool TlsTransport::open() {
     return true;
   close();
   p->error.clear();
+  if (p->cancelled()) {
+    p->error = "cancelled";
+    return false;
+  }
   mbedtls_ctr_drbg_free(&p->rng);
   mbedtls_ctr_drbg_init(&p->rng);
   if (!p->tcp.open()) {
-    p->error = "TCP connect failed/timeout";
+    p->error = p->cancelled() ? "cancelled" : "TCP connect failed/timeout";
+    return false;
+  }
+  if (p->cancelled()) {
+    p->error = "cancelled";
+    close();
     return false;
   }
   return p->defer_tls || upgrade_tls(p->handshake_ms);
+}
+void TlsTransport::set_cancel_flag(const std::atomic<bool>* flag) {
+  p->cancel = flag;
+  p->tcp.set_cancel_flag(flag);
 }
 bool TlsTransport::upgrade_tls(int timeout_ms) {
   if (p->ready) return true;
@@ -134,6 +159,10 @@ bool TlsTransport::upgrade_tls(int timeout_ms) {
     ok = p->check(r);
     if ((r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) && !p->remaining())
       p->error = "TLS handshake timeout";
+    if (p->cancelled()) {
+      p->error = "cancelled";
+      ok = false;
+    }
   }
   if (!ok) {
     close();
@@ -175,6 +204,11 @@ int TlsTransport::read(uint8_t* b, size_t n, int ms) {
     return -1;
   p->start(ms);
   int r = p->run([&] { return mbedtls_ssl_read(&p->ssl, b, n); });
+  if (p->cancelled()) {
+    p->error = "cancelled";
+    close();
+    return -1;
+  }
   if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
     return 0;
   if (r <= 0) {
@@ -192,6 +226,11 @@ int TlsTransport::write(const uint8_t* b, size_t n, int ms) {
     return -1;
   p->start(ms);
   int r = p->run([&] { return mbedtls_ssl_write(&p->ssl, b, n); });
+  if (p->cancelled()) {
+    p->error = "cancelled";
+    close();
+    return -1;
+  }
   if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
     close();
     return 0;

@@ -1,4 +1,5 @@
 #include "app_state.h"
+#include "adb_actions.h"
 #include "tls_transport.h"
 #include "adb_usb.h"
 #include "adb_wifi.h"
@@ -136,6 +137,10 @@ bool DeviceManager::add_wifi_tls(const std::string &instance,
       it->lost = false;
       changed = true;
     }
+    if (it->stale_misses) {
+      it->stale_misses = 0;
+      changed = true;
+    }
     if (changed)
       ++generation_;
     return true;
@@ -154,6 +159,49 @@ bool DeviceManager::add_wifi_tls(const std::string &instance,
   devices.push_back(std::move(d));
   ++generation_;
   return true;
+}
+void DeviceManager::prune_wifi_tls(const std::vector<std::string> &present) {
+  std::lock_guard<std::mutex> g(lock);
+  bool changed = false;
+  for (auto it = devices.begin(); it != devices.end();) {
+    if (it->kind != "wifi_tls") {
+      ++it;
+      continue;
+    }
+    bool seen = std::find(present.begin(), present.end(),
+                          it->service_instance) != present.end();
+    if (seen) {
+      if (it->stale_misses) {
+        it->stale_misses = 0;
+        changed = true;
+      }
+      ++it;
+      continue;
+    }
+    if (is_active(*it)) {
+      if (!it->lost) {
+        it->lost = true;
+        changed = true;
+      }
+      if (it->state == DeviceState::connected) {
+        it->state = DeviceState::disconnected;
+        it->reason = "无线调试服务已消失 (lost)";
+        if (session_id == it->id)
+          pending_disconnect_id = it->id;
+        changed = true;
+      }
+      ++it;
+      continue;
+    }
+    if (++it->stale_misses >= 3) {
+      it = devices.erase(it);
+      changed = true;
+    } else {
+      ++it;
+    }
+  }
+  if (changed)
+    ++generation_;
 }
 bool DeviceManager::set_port(int id, uint16_t port) {
   if (!port)
@@ -426,6 +474,98 @@ ShellStatus DeviceManager::shell_status() const {
   s.exit_code = shell.exit_code;
   return s;
 }
+static std::string action_title(ActionKind kind) {
+  switch (kind) {
+  case ActionKind::DeviceInfo:
+    return "设备信息";
+  case ActionKind::Packages:
+    return "应用包";
+  case ActionKind::SettingsGet:
+    return "读取设置";
+  case ActionKind::SettingsPut:
+    return "修改设置";
+  case ActionKind::SettingsDelete:
+    return "删除设置";
+  case ActionKind::ForceStop:
+    return "强制停止";
+  }
+  return "操作";
+}
+bool DeviceManager::submit_action(const ActionRequest &req, uint32_t *seq_out) {
+  std::string check;
+  switch (req.kind) {
+  case ActionKind::DeviceInfo:
+  case ActionKind::Packages:
+    break;
+  case ActionKind::SettingsGet:
+    if (!adb::build_settings_get(req.ns, req.key, check))
+      return false;
+    break;
+  case ActionKind::SettingsPut:
+    if (!adb::build_settings_put(req.ns, req.key, req.value, check))
+      return false;
+    break;
+  case ActionKind::SettingsDelete:
+    if (!adb::build_settings_delete(req.ns, req.key, check))
+      return false;
+    break;
+  case ActionKind::ForceStop:
+    if (!adb::build_force_stop(req.package, check))
+      return false;
+    break;
+  default:
+    return false;
+  }
+  std::lock_guard<std::mutex> g(lock);
+  if (action.busy || !session_id)
+    return false;
+  auto it = find_locked(devices, session_id);
+  if (it == devices.end() || it->state != DeviceState::connected)
+    return false;
+  uint32_t next_seq = action.seq + 1;
+  action = ActionView{};
+  action.busy = true;
+  action.done = false;
+  action.failed = false;
+  action.seq = next_seq;
+  action.kind = req.kind;
+  action.title = action_title(req.kind);
+  if (seq_out)
+    *seq_out = action.seq;
+  WorkItem item;
+  item.type = WorkItem::Action;
+  item.action = req;
+  {
+    std::lock_guard<std::mutex> wg(work_lock);
+    queue.push_back(std::move(item));
+  }
+  return true;
+}
+bool DeviceManager::wait_action(uint32_t seq, ActionView &out, int timeout_ms) {
+  auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> g(lock);
+      if (action.seq == seq && action.done) {
+        out = action;
+        return true;
+      }
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      std::lock_guard<std::mutex> g(lock);
+      out = action;
+      if (!out.done)
+        out.error = "等待操作结果超时";
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+ActionView DeviceManager::action_view() const {
+  std::lock_guard<std::mutex> g(lock);
+  return action;
+}
 void DeviceManager::fail_device(int id, const std::string &reason) {
   std::lock_guard<std::mutex> g(lock);
   auto it = find_locked(devices, id);
@@ -618,6 +758,7 @@ void DeviceManager::do_disconnect() {
   int id = session_id;
   session_id = 0;
   shell.busy = false;
+  action.busy = false;
   for (auto &d : devices) {
     if (d.lost) {
       if (d.id == id) {
@@ -684,6 +825,176 @@ void DeviceManager::do_shell(const std::string &cmd) {
     }
   }
 }
+void DeviceManager::do_action(const ActionRequest &req) {
+  ActionView result;
+  {
+    std::lock_guard<std::mutex> g(lock);
+    result.seq = action.seq;
+    result.title = action.title;
+    result.kind = action.kind;
+  }
+  bool ok = true;
+  bool failed = false;
+  int exit_code = -1;
+  std::string err;
+  if (!conn || !transport || !transport->is_connected()) {
+    ok = false;
+    failed = true;
+    err = "未连接";
+  } else {
+    try {
+      switch (req.kind) {
+      case ActionKind::DeviceInfo: {
+        std::string stderr_all;
+        int last_exit = 0;
+        for (size_t i = 0; i < adb::kDeviceInfoKeyCount; ++i) {
+          std::string cmd;
+          if (!adb::build_getprop(adb::kDeviceInfoKeys[i], cmd)) {
+            ok = false;
+            err = "参数无效";
+            break;
+          }
+          auto r = adb::run_shell(*conn, cmd, 10000);
+          result.pairs.emplace_back(adb::kDeviceInfoKeys[i],
+                                    adb::trim(r.stdout_text));
+          last_exit = r.exit_code;
+          if (!r.stderr_text.empty())
+            stderr_all += r.stderr_text;
+        }
+        if (ok) {
+          exit_code = last_exit;
+          std::string se = adb::trim(stderr_all);
+          if (!se.empty())
+            err = se;
+          else if (exit_code != 0)
+            err = "exit " + std::to_string(exit_code);
+        }
+        break;
+      }
+      case ActionKind::Packages: {
+        auto r = adb::run_shell(*conn, "pm list packages", 15000);
+        auto parsed = adb::parse_packages(r.stdout_text);
+        result.items = std::move(parsed.packages);
+        result.truncated = parsed.truncated;
+        exit_code = r.exit_code;
+        std::string se = adb::trim(r.stderr_text);
+        if (!se.empty())
+          err = se;
+        else if (exit_code != 0)
+          err = "exit " + std::to_string(exit_code);
+        break;
+      }
+      case ActionKind::SettingsGet: {
+        std::string cmd;
+        if (!adb::build_settings_get(req.ns, req.key, cmd)) {
+          ok = false;
+          err = "参数无效";
+          break;
+        }
+        auto r = adb::run_shell(*conn, cmd, 10000);
+        result.text = adb::trim(r.stdout_text);
+        exit_code = r.exit_code;
+        std::string se = adb::trim(r.stderr_text);
+        if (!se.empty())
+          err = se;
+        else if (exit_code != 0)
+          err = "exit " + std::to_string(exit_code);
+        break;
+      }
+      case ActionKind::SettingsPut: {
+        std::string cmd;
+        if (!adb::build_settings_put(req.ns, req.key, req.value, cmd)) {
+          ok = false;
+          err = "参数无效";
+          break;
+        }
+        auto r = adb::run_shell(*conn, cmd, 10000);
+        result.text = adb::trim(r.stdout_text);
+        exit_code = r.exit_code;
+        std::string se = adb::trim(r.stderr_text);
+        if (!se.empty())
+          err = se;
+        else if (exit_code != 0)
+          err = "exit " + std::to_string(exit_code);
+        break;
+      }
+      case ActionKind::SettingsDelete: {
+        std::string cmd;
+        if (!adb::build_settings_delete(req.ns, req.key, cmd)) {
+          ok = false;
+          err = "参数无效";
+          break;
+        }
+        auto r = adb::run_shell(*conn, cmd, 10000);
+        result.text = adb::trim(r.stdout_text);
+        exit_code = r.exit_code;
+        std::string se = adb::trim(r.stderr_text);
+        if (!se.empty())
+          err = se;
+        else if (exit_code != 0)
+          err = "exit " + std::to_string(exit_code);
+        break;
+      }
+      case ActionKind::ForceStop: {
+        std::string cmd;
+        if (!adb::build_force_stop(req.package, cmd)) {
+          ok = false;
+          err = "参数无效";
+          break;
+        }
+        auto r = adb::run_shell(*conn, cmd, 10000);
+        result.text = adb::trim(r.stdout_text);
+        exit_code = r.exit_code;
+        std::string se = adb::trim(r.stderr_text);
+        if (!se.empty())
+          err = se;
+        else if (exit_code != 0)
+          err = "exit " + std::to_string(exit_code);
+        break;
+      }
+      default:
+        ok = false;
+        err = "未知操作";
+        break;
+      }
+    } catch (const std::exception &e) {
+      ok = false;
+      err = e.what();
+    }
+  }
+  failed = !ok || exit_code != 0 || !err.empty();
+  bool alive = transport && transport->is_connected();
+  {
+    std::lock_guard<std::mutex> g(lock);
+    action.busy = false;
+    action.done = true;
+    action.failed = failed;
+    action.pairs = std::move(result.pairs);
+    action.items = std::move(result.items);
+    action.text = std::move(result.text);
+    action.error = err;
+    action.exit_code = exit_code;
+    action.truncated = result.truncated;
+  }
+  if (!ok && !alive) {
+    if (transport)
+      transport->close();
+    conn.reset();
+    transport.reset();
+    crypto.reset();
+    std::lock_guard<std::mutex> g(lock);
+    int id = session_id;
+    session_id = 0;
+    if (id) {
+      auto it = find_locked(devices, id);
+      if (it != devices.end() && !it->lost) {
+        it->state = DeviceState::error;
+        it->reason = "连接断开: " + err;
+        ++generation_;
+      }
+    }
+  }
+}
 void DeviceManager::worker_loop() {
   auto last_scan = std::chrono::steady_clock::now() - std::chrono::seconds(5);
   for (;;) {
@@ -719,6 +1030,8 @@ void DeviceManager::worker_loop() {
         do_disconnect();
       else if (item.type == WorkItem::Shell)
         do_shell(item.cmd);
+      else if (item.type == WorkItem::Action)
+        do_action(item.action);
       continue;
     }
     vTaskDelay(pdMS_TO_TICKS(50));

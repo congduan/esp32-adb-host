@@ -38,6 +38,8 @@ void PairingManager::start_qr() {
   std::string p = random_alnum(16);
   std::string payload = "WIFI:T:ADB;S:" + s + ";P:" + p + ";;";
   std::lock_guard<std::mutex> g(lock_);
+  if (cancel_flag_)
+    cancel_flag_->store(true);
   ++session_id_;
   guid_.clear();
   code_mode_ = false;
@@ -59,6 +61,8 @@ void PairingManager::start_code(const std::string& digits) {
     if (!std::isdigit(static_cast<unsigned char>(c)))
       valid = false;
   std::lock_guard<std::mutex> g(lock_);
+  if (cancel_flag_)
+    cancel_flag_->store(true);
   ++session_id_;
   guid_.clear();
   peer_ip_.clear();
@@ -142,7 +146,13 @@ void PairingManager::task_loop() {
       }
     }
     if (mgr_) {
-      for (const auto& svc : connect) mgr_->add_wifi_tls(svc.instance, svc.ip, svc.port);
+      std::vector<std::string> present;
+      present.reserve(connect.size());
+      for (const auto& svc : connect) {
+        mgr_->add_wifi_tls(svc.instance, svc.ip, svc.port);
+        present.push_back(svc.instance);
+      }
+      mgr_->prune_wifi_tls(present);
       std::string guid;
       uint64_t id;
       {
@@ -188,6 +198,13 @@ void PairingManager::worker_loop() {
       continue;
     }
     std::string guid, error;
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    {
+      std::lock_guard<std::mutex> g(lock_);
+      if (session_id_ != id)
+        continue;
+      cancel_flag_ = cancel;
+    }
     try {
       std::string cert, pem;
       if (!keys_) throw std::runtime_error("密钥服务不可用");
@@ -205,6 +222,7 @@ void PairingManager::worker_loop() {
       adb::Crypto local;
       local.import_pem(pem);
       TlsTransport tls(job.peer_ip, job.peer_port, cert, pem);
+      tls.set_cancel_flag(cancel.get());
       if (!tls.open())
         throw std::runtime_error("TLS: " + tls.error());
       uint8_t exported[64];
@@ -225,6 +243,8 @@ void PairingManager::worker_loop() {
     }
     {
       std::lock_guard<std::mutex> g(lock_);
+      if (cancel_flag_ == cancel)
+        cancel_flag_.reset();
       if (session_id_ != id)
         continue;
       guid_ = guid;

@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 class KeyStore;
 
@@ -37,6 +38,39 @@ struct Device {
   bool usb = false;
   bool tls = false;
   bool manual = false; // console-added Wi-Fi endpoint, not pruned by DHCP scan
+  int stale_misses = 0; // consecutive mDNS polls where a TLS service was absent
+};
+
+enum class ActionKind {
+  DeviceInfo,
+  Packages,
+  SettingsGet,
+  SettingsPut,
+  SettingsDelete,
+  ForceStop,
+};
+
+struct ActionRequest {
+  ActionKind kind = ActionKind::DeviceInfo;
+  std::string package;
+  std::string ns;
+  std::string key;
+  std::string value;
+};
+
+struct ActionView {
+  bool busy = false;
+  bool done = false;
+  bool failed = false;
+  uint32_t seq = 0;
+  std::string title;
+  ActionKind kind = ActionKind::DeviceInfo;
+  std::vector<std::pair<std::string, std::string>> pairs;
+  std::vector<std::string> items;
+  std::string text;
+  std::string error;
+  int exit_code = -1;
+  bool truncated = false;
 };
 
 struct ShellView {
@@ -62,9 +96,10 @@ struct KeyView {
 
 class DeviceManager {
   struct WorkItem {
-    enum Type { Connect, Disconnect, Shell } type;
+    enum Type { Connect, Disconnect, Shell, Action } type;
     int id = 0;
     std::string cmd;
+    ActionRequest action;
   };
 
   mutable std::mutex lock;
@@ -77,6 +112,7 @@ class DeviceManager {
   KeyStore *keys = nullptr;
 
   ShellView shell;
+  ActionView action;
   int session_id = 0; // protected by lock
   int connecting_id = 0; // worker-only
   std::atomic<int> pending_disconnect_id{0};
@@ -92,6 +128,7 @@ class DeviceManager {
   void do_connect(int id);
   void do_disconnect();
   void do_shell(const std::string &cmd);
+  void do_action(const ActionRequest &req);
   void fail_device(int id, const std::string &reason);
   void handle_adb_event(adb::HandshakeEvent ev);
   static void adb_event_cb(void *ctx, adb::HandshakeEvent ev) {
@@ -110,6 +147,8 @@ public:
   // Adds/updates a device discovered via mDNS _adb-tls-connect._tcp.
   bool add_wifi_tls(const std::string &instance, const std::string &ip,
                     uint16_t port);
+  // Marks or removes wifi_tls devices whose mDNS service is no longer present.
+  void prune_wifi_tls(const std::vector<std::string> &present);
   bool set_port(int id, uint16_t port);
   bool connect(int id);
   void disconnect();
@@ -117,6 +156,9 @@ public:
   bool wait_shell(uint32_t seq, ShellView &out, int timeout_ms);
   ShellView shell_view() const;
   ShellStatus shell_status() const;
+  bool submit_action(const ActionRequest &req, uint32_t *seq_out = nullptr);
+  bool wait_action(uint32_t seq, ActionView &out, int timeout_ms);
+  ActionView action_view() const;
   void regen_key();
   void usb_attached();
   void usb_detached();

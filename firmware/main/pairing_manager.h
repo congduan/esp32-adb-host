@@ -1,5 +1,7 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -74,5 +76,6 @@ class PairingManager {
   uint64_t generation_ = 0;
   std::vector<MdnsService> pairing_results_;
   std::vector<MdnsService> connect_results_;
+  std::shared_ptr<std::atomic<bool>> cancel_flag_;
   TaskHandle_t task_ = nullptr;
 };

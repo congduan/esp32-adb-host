@@ -74,8 +74,9 @@ static void task(void *arg) {
     in >> cmd;
     if (cmd == "help") {
       puts("help | devices | scan | wifi <ip> [port] | connect <n> | "
-           "shell <cmd> | disconnect | pair | paircode <6位> | mdns | "
-           "pairstatus | key info | key regen");
+           "shell <cmd> | action info|packages|get|put|del|stop ... | "
+           "disconnect | pair | paircode <6位> | mdns | pairstatus | "
+           "key info | key regen");
     } else if (cmd == "devices" || cmd == "list") {
       auto devices = m.snapshot();
       if (devices.empty())
@@ -140,6 +141,61 @@ static void task(void *arg) {
               printf("stderr: %s\n", v.err.c_str());
             printf("exit=%d\n", v.exit_code);
           }
+        }
+      }
+    } else if (cmd == "action") {
+      std::string sub;
+      in >> sub;
+      ActionRequest req;
+      bool usage = false;
+      if (sub == "info") {
+        req.kind = ActionKind::DeviceInfo;
+      } else if (sub == "packages") {
+        req.kind = ActionKind::Packages;
+      } else if (sub == "get") {
+        req.kind = ActionKind::SettingsGet;
+        if (!(in >> req.ns >> req.key))
+          usage = true;
+      } else if (sub == "put") {
+        req.kind = ActionKind::SettingsPut;
+        if (!(in >> req.ns >> req.key >> req.value))
+          usage = true;
+      } else if (sub == "del") {
+        req.kind = ActionKind::SettingsDelete;
+        if (!(in >> req.ns >> req.key))
+          usage = true;
+      } else if (sub == "stop") {
+        req.kind = ActionKind::ForceStop;
+        if (!(in >> req.package))
+          usage = true;
+      } else {
+        usage = true;
+      }
+      if (usage) {
+        puts("usage: action info | packages | get <ns> <key> | "
+             "put <ns> <key> <value> | del <ns> <key> | stop <pkg>");
+      } else {
+        uint32_t seq = 0;
+        if (!m.submit_action(req, &seq)) {
+          puts("action rejected (invalid args, not connected or busy)");
+        } else {
+          ActionView v;
+          if (!m.wait_action(seq, v, 20000))
+            puts("action timeout");
+          if (v.kind == ActionKind::DeviceInfo) {
+            for (auto &p : v.pairs)
+              printf("%s=%s\n", p.first.c_str(), p.second.c_str());
+          } else if (v.kind == ActionKind::Packages) {
+            for (auto &pkg : v.items)
+              printf("%s\n", pkg.c_str());
+            printf("count=%u truncated=%d\n", unsigned(v.items.size()),
+                   v.truncated ? 1 : 0);
+          } else if (!v.text.empty()) {
+            printf("value=%s\n", v.text.c_str());
+          }
+          if (!v.error.empty())
+            printf("error: %s\n", v.error.c_str());
+          printf("exit=%d\n", v.exit_code);
         }
       }
     } else if (cmd == "disconnect") {

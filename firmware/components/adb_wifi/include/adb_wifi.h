@@ -1,5 +1,6 @@
 #pragma once
 #include "adb_transport.h"
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -27,12 +28,14 @@ class TcpTransport : public adb::ITransport {
   uint16_t port;
   int connect_timeout_ms;
   int fd = -1;
+  const std::atomic<bool> *cancel = nullptr;
   int io(void *, size_t, int, bool);
 
 public:
   TcpTransport(std::string h, uint16_t p, int timeout_ms = 5000)
       : host(std::move(h)), port(p), connect_timeout_ms(timeout_ms) {}
   ~TcpTransport() { close(); }
+  void set_cancel_flag(const std::atomic<bool> *flag) { cancel = flag; }
   bool open() override;
   void close() override;
   int read(uint8_t *b, size_t n, int ms) override {

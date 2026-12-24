@@ -6,7 +6,9 @@
 #include "esp_wifi_ap_get_sta_list.h"
 #include "lwip/sockets.h"
 #include "mdns.h"
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -107,6 +109,8 @@ std::vector<WifiClient> wifi_scan_clients() {
 bool TcpTransport::open() {
   if (fd >= 0)
     return true;
+  if (cancel && cancel->load())
+    return false;
   sockaddr_in addr = {};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
@@ -122,13 +126,33 @@ bool TcpTransport::open() {
     return false;
   }
   if (rc < 0) {
-    fd_set set;
-    FD_ZERO(&set);
-    FD_SET(fd, &set);
-    timeval tv = {connect_timeout_ms / 1000, (connect_timeout_ms % 1000) * 1000};
-    if (select(fd + 1, nullptr, &set, nullptr, &tv) <= 0) {
-      close();
-      return false;
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(connect_timeout_ms);
+    for (;;) {
+      if (cancel && cancel->load()) {
+        close();
+        return false;
+      }
+      auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        close();
+        return false;
+      }
+      auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     deadline - now)
+                     .count();
+      int slice = rem > 100 ? 100 : int(rem);
+      if (slice <= 0)
+        slice = 1;
+      fd_set set;
+      FD_ZERO(&set);
+      FD_SET(fd, &set);
+      timeval tv = {slice / 1000, (slice % 1000) * 1000};
+      int s = select(fd + 1, nullptr, &set, nullptr, &tv);
+      if (s < 0)
+        continue;
+      if (s > 0)
+        break;
     }
     int err = 0;
     socklen_t len = sizeof err;
@@ -148,19 +172,40 @@ void TcpTransport::close() {
 int TcpTransport::io(void *b, size_t n, int ms, bool wr) {
   if (fd < 0 || ms < 0)
     return -1;
-  fd_set s;
-  FD_ZERO(&s);
-  FD_SET(fd, &s);
-  timeval tv = {ms / 1000, (ms % 1000) * 1000};
-  int rc = select(fd + 1, wr ? nullptr : &s, wr ? &s : nullptr, nullptr, &tv);
-  if (rc <= 0)
-    return rc;
-  rc = wr ? send(fd, b, n, 0) : recv(fd, b, n, 0);
-  if (rc <= 0) {
-    close();
-    return -1;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  for (;;) {
+    if (cancel && cancel->load()) {
+      close();
+      return -1;
+    }
+    auto now = std::chrono::steady_clock::now();
+    auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                   deadline - now)
+                   .count();
+    if (ms > 0 && rem <= 0)
+      return 0;
+    int slice = ms == 0 ? 0 : (rem > 100 ? 100 : int(rem));
+    if (ms > 0 && slice <= 0)
+      return 0;
+    fd_set s;
+    FD_ZERO(&s);
+    FD_SET(fd, &s);
+    timeval tv = {slice / 1000, (slice % 1000) * 1000};
+    int rc = select(fd + 1, wr ? nullptr : &s, wr ? &s : nullptr, nullptr, &tv);
+    if (rc < 0)
+      return -1;
+    if (rc == 0) {
+      if (ms == 0 || std::chrono::steady_clock::now() >= deadline)
+        return 0;
+      continue;
+    }
+    int r = wr ? send(fd, b, n, 0) : recv(fd, b, n, 0);
+    if (r <= 0) {
+      close();
+      return -1;
+    }
+    return r;
   }
-  return rc;
 }
 
 bool wifi_mdns_ready() { return mdns_ready; }

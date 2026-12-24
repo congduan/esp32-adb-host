@@ -45,10 +45,12 @@ M3a 实现范围、源码核对与待真机验证项见 [M3a 实现说明](docs/
 
 ## M4 — 操作面板与文件
 
-- ⬜ 快捷命令（`getprop`、`pm list packages`、`settings get/put/delete`、`am force-stop`）与结果展示
+- ✅ 快捷命令（`getprop`、`pm list packages`、`settings get/put/delete`、`am force-stop`）与结果展示（M4a：软件/构建通过，真机待验证）
 - ⬜ sync 文件 push/pull（TF 卡选择）
 - ⬜ 视觉打磨（圆屏设计规范，触控 ≥48dp，动效克制）
 - ⬜ 设置页（AP SSID/密码、快捷命令编辑）
+
+M4a 实现范围、API 取舍与验证边界见 [M4a 实现说明](docs/m4a-notes.md)；勾选仅表示主机测试与固件构建通过，未做真机验证。
 
 ## M5 — 稳定性与交付
 

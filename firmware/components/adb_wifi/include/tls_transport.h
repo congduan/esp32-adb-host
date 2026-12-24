@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <memory>
 
 #include "adb_wifi.h"
@@ -16,6 +17,7 @@ class TlsTransport : public adb::ITransport {
   int read(uint8_t*, size_t, int) override;
   int write(const uint8_t*, size_t, int) override;
   bool is_connected() const override;
+  void set_cancel_flag(const std::atomic<bool> *flag);
   bool export_keying_material(uint8_t out[64]);
   std::string error() const;
 };
