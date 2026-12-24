@@ -1,4 +1,5 @@
 #include "adb_connection.h"
+#include "adb_features.h"
 #include "mbedtls_compat.h"
 #include "shell_protocol.h"
 #include <algorithm>
@@ -14,6 +15,10 @@ void check(bool b) {
   if (!b)
     throw std::runtime_error("fake device assertion");
 }
+std::string banner_text(const Bytes &b) {
+  auto nul = std::find(b.begin(), b.end(), 0);
+  return std::string(b.begin(), nul);
+}
 class FakeTransport : public ITransport {
   Bytes input;
   std::deque<uint8_t> output;
@@ -27,6 +32,9 @@ class FakeTransport : public ITransport {
   void queue(Packet p) {
     auto b = encode(p);
     output.insert(output.end(), b.begin(), b.end());
+  }
+  Bytes cnxn_reply() const {
+    return Bytes(cnxn_banner.begin(), cnxn_banner.end());
   }
   void packet(Packet p) {
     if (p.command == A_AUTH && p.arg0 == AUTH_RSAPUBLICKEY)
@@ -44,6 +52,8 @@ class FakeTransport : public ITransport {
     }
     if (step == 0) {
       check(p.command == A_CNXN);
+      host_banner = banner_text(p.data);
+      check(host_banner == "host::features=shell_v2;");
       queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 42)});
       step = 1;
     } else if (step == 1) {
@@ -61,7 +71,7 @@ class FakeTransport : public ITransport {
         queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 43)});
         step = 2;
       } else {
-        queue({A_CNXN, VERSION, 4096, {}});
+        queue({A_CNXN, VERSION, 4096, cnxn_reply()});
         step = 3;
       }
     } else if (step == 2) {
@@ -73,11 +83,12 @@ class FakeTransport : public ITransport {
         queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 44)});
         step = 3;
       } else {
-        queue({A_CNXN, VERSION, 4096, {}});
+        queue({A_CNXN, VERSION, 4096, cnxn_reply()});
         step = 3;
       }
     } else if (step == 3) {
       check(p.command == A_OPEN);
+      opened_service = banner_text(p.data);
       local = p.arg0;
       queue({A_OKAY, 99, local, {}});
       if (upload) {
@@ -85,14 +96,18 @@ class FakeTransport : public ITransport {
         step = 4;
         return;
       }
-      Bytes all;
-      for (auto f : {ShellFrame{1, {'o', 'k'}}, ShellFrame{2, {'e'}},
-                     ShellFrame{3, {7}}}) {
-        auto b = encode_shell(f);
-        all.insert(all.end(), b.begin(), b.end());
+      if (plain_shell) {
+        queue({A_WRTE, 99, local, Bytes{'o', '\r', '\n', 'k', '\r', '\n'}});
+      } else {
+        Bytes all;
+        for (auto f : {ShellFrame{1, {'o', 'k'}}, ShellFrame{2, {'e'}},
+                       ShellFrame{3, {7}}}) {
+          auto b = encode_shell(f);
+          all.insert(all.end(), b.begin(), b.end());
+        }
+        queue({A_WRTE, 99, local, Bytes(all.begin(), all.begin() + 3)});
+        queue({A_WRTE, 99, local, Bytes(all.begin() + 3, all.end())});
       }
-      queue({A_WRTE, 99, local, Bytes(all.begin(), all.begin() + 3)});
-      queue({A_WRTE, 99, local, Bytes(all.begin() + 3, all.end())});
       queue({A_CLSE, 99, local, {}});
       step = 4;
     } else if (upload && p.command == A_WRTE) {
@@ -115,11 +130,15 @@ public:
     if (tls_mode == 2) return false;
     if (tls_mode == 3) queue({A_AUTH, AUTH_TOKEN, 0, Bytes(20, 42)});
     else if (tls_mode == 5) queue({A_STLS, kStlsVersion, 0, {}});
-    else queue({A_CNXN, VERSION, 4096, {}});
+    else queue({A_CNXN, VERSION, 4096, cnxn_reply()});
     return true;
   }
   size_t uploaded = 0, write_packets = 0;
   int pubkey_writes = 0;
+  std::string cnxn_banner = "device::features=shell_v2;";
+  std::string host_banner;
+  std::string opened_service;
+  bool plain_shell = false;
   FakeTransport(Crypto &k, bool f, bool u = false, bool df = false)
       : key(k), fallback(f), upload(u), double_fallback(df) {}
   bool open() override {
@@ -311,8 +330,15 @@ int main() {
                        HandshakeEvent::AwaitingAuthorization});
     expected.push_back(HandshakeEvent::Connected);
     check(seen == expected && c.is_ready());
+    check(c.device_shell_v2() && c.device_has_feature("shell_v2") &&
+          !c.device_has_feature("cmd"));
     auto r = run_shell(c, "id");
-    check(r.stdout_text == "ok" && r.stderr_text == "e" && r.exit_code == 7);
+    check(t.opened_service == "shell,v2,raw:id");
+    check(r.stdout_text == "ok" && r.stderr_text == "e" && r.exit_code == 7 &&
+          r.exit_known);
+    check(t.host_banner == "host::features=shell_v2;");
+    check(parse_banner(t.host_banner).features ==
+          std::vector<std::string>{"shell_v2"});
   }
   {
     FakeTransport t(key, true, false, true);
@@ -492,5 +518,65 @@ int main() {
     check(t.max_auth_read_ms > 0 && t.max_auth_read_ms <= 250);
     check(!c.is_ready() && !c.awaiting_authorization() &&
           c.auth_wait_remaining_ms() == 0 && !t.is_connected());
+  }
+  // Banner parsing: AOSP semantics (last features= wins, colon-delimited
+  // property section, key=value must split into exactly two parts) plus
+  // token trimming / empty-token removal / deduplication.
+  {
+    struct BannerCase {
+      const char *banner;
+      std::vector<std::string> features;
+    };
+    const BannerCase cases[] = {
+        {"device::features=shell_v2,cmd;", {"shell_v2", "cmd"}},
+        {"device::features=shell_v2;features=cmd;", {"cmd"}},
+        {"device::ro.product.model=x;features=shell_v2,cmd;",
+         {"shell_v2", "cmd"}},
+        {"device::features=shell_v2,,cmd,;", {"shell_v2", "cmd"}},
+        {"device::features= shell_v2 , cmd ;", {"shell_v2", "cmd"}},
+        {"device::features=shell_v2,cmd,shell_v2;", {"shell_v2", "cmd"}},
+        {"device::features=;", {}},
+        {"device::ro.product.model=x;", {}},
+        {"device::", {}},
+        {"", {}},
+        {"device::ro.product.name=a=b;", {}},
+        {"device::ro.product.name=a=b;features=shell_v2;", {"shell_v2"}},
+        {"device::features=shell_v2;ro.product.model=x:y", {"shell_v2"}},
+    };
+    for (const auto &tc : cases) {
+      auto info = parse_banner(tc.banner);
+      check(info.features == tc.features);
+      for (const auto &f : tc.features)
+        check(has_feature(info, f.c_str()));
+    }
+    check(!has_feature(parse_banner("device::features=shell_v2;"), "cmd"));
+    check(!has_feature(parse_banner("device::features=shell_v2;"), nullptr));
+  }
+  // Device without shell_v2: plain "shell:" fallback, raw bytes as stdout,
+  // exit code unknown (never reported as 0).
+  for (const char *banner : {"device::features=cmd;", "device::", "",
+                             "device::features=;"}) {
+    FakeTransport t(key, false);
+    t.cnxn_banner = banner;
+    t.plain_shell = true;
+    AdbConnection c(t, key);
+    c.connect();
+    check(!c.device_shell_v2() && !c.device_has_feature("shell_v2"));
+    auto r = run_shell(c, "id");
+    check(t.opened_service == "shell:id");
+    check(r.stdout_text == "o\r\nk\r\n" && r.stderr_text.empty());
+    check(!r.exit_known && r.exit_code == -1);
+    check(t.host_banner == "host::features=shell_v2;");
+  }
+  // Device advertising shell_v2 among other features keeps the v2 path.
+  {
+    FakeTransport t(key, false);
+    t.cnxn_banner = "device::features=cmd,shell_v2,stat_v2;";
+    AdbConnection c(t, key);
+    c.connect();
+    check(c.device_shell_v2() && c.device_has_feature("stat_v2"));
+    auto r = run_shell(c, "getprop");
+    check(t.opened_service == "shell,v2,raw:getprop");
+    check(r.exit_known && r.exit_code == 7 && r.stderr_text == "e");
   }
 }
