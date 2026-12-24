@@ -29,15 +29,17 @@
 
 实现范围、API 取舍与待真机验证项见 [M2 实现说明](docs/m2-notes.md)。勾选表示软件实现/构建通过，不代表已上板验证；USB 路径已接入状态机但尚未真机验证。
 
-## M3 — Android 11+ 无线调试配对 + USB-OTG 真机
+## M3 — Android 11+ 无线调试配对 + USB-OTG 真机（🟡 M3a 协议层/二维码界面/mDNS 已完成，M3b 做 TLS 与端到端）
 
-- ⬜ **二维码配对（首选 UX）**：圆屏显示 `WIFI:T:ADB;S:studio-<10位随机>;P:<口令>;;` 二维码（单文件 QR 编码库 + LVGL canvas），手机「无线调试 → 使用二维码配对设备」扫码；手机按 `S` 起 `_adb-tls-pairing._tcp` 配对服务（格式见 ARCHITECTURE §6）
-- ⬜ 6 位配对码兜底（屏幕数字键盘输入，复用 M2 数字键盘组件）
-- ⬜ SPAKE2 配对（`pairing_connection` / `pairing_auth` 移植，AES-128-GCM、TLS exporter）→ 生成/信任客户端证书
-- ⬜ mDNS 浏览器：`_adb-tls-pairing._tcp`（配对）与 `_adb-tls-connect._tcp`（连接），替代手动端口输入
-- ⬜ TLS 连接（客户端证书）→ CNXN/AUTH → shell
+- ✅ **二维码配对界面（M3a）**：圆屏显示 `WIFI:T:ADB;S:studio-<10位随机>;P:<16位随机>;;` 二维码（vendor qrcodegen + LVGL canvas），`PairingManager` 生成 S/P/payload 并轮询 mDNS；实际 TLS+SPAKE2 连接串接留给 M3b
+- ✅ 6 位配对码兜底（M3a：复用 M2 数字键盘输入，`start_code` 等待 `adb-*` mDNS 配对服务）
+- ✅ SPAKE2 配对协议层（M3a：`ed25519_group`/`spake2`/`pairing_auth`/`pairing_connection` 移植，AES-128-GCM、HKDF、主机测试全绿；TLS exporter 64B 由调用方传入，M3b 接 TLS 1.3 `"adb-label"`）
+- ✅ mDNS 浏览器（M3a：`_adb-tls-pairing._tcp` 匹配 `S`/`adb-*`，`_adb-tls-connect._tcp` 发现结果以 `wifi_tls` 加入设备列表）
+- ⬜ TLS 连接（客户端证书生成/信任、TLS 1.3 exporter）→ SPAKE2 配对端到端 → CNXN/AUTH → shell（M3b）
 - ⬜ USB-OTG host 传输完整接入（bulk 收发 + AUTH）——需外部 5V VBUS 与真机验证
 - ⬜ 首次授权提示 UI（公钥 NVS 持久化已在 M2 完成）
+
+M3a 实现范围、源码核对与待真机验证项见 [M3a 实现说明](docs/m3a-notes.md)。
 
 ## M4 — 操作面板与文件
 

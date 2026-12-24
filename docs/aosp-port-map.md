@@ -13,7 +13,9 @@
 | `adb_io.cpp` | `adb_core/src/adb_io.cpp` | 带超时的整段读写助手 |
 | `shell_protocol.h` / `shell_service_protocol.cpp` | `adb_core/src/shell_protocol.cpp` | shell v2 包（1B id + 4B LE len，id 0..5） |
 | `file_sync_protocol.h` / `client/file_sync_client.cpp` | `adb_core/src/sync_client.cpp` | sync v1：`STAT`/`SEND`/`RECV` + `DATA`/`DONE`/`OKAY`/`FAIL` |
-| `pairing_auth/pairing_auth.cpp`、`pairing_connection/pairing_connection.cpp` | `adb_core/src/pairing.cpp`（M3） | SPAKE2 + AES-128-GCM + TLS keying material exporter 的配对流程 |
+| `pairing_auth/pairing_auth.cpp`、`pairing_auth/aes_128_gcm.cpp` | `adb_core/src/pairing_auth.cpp` | SPAKE2 + HKDF-SHA256 + AES-128-GCM（M3a） |
+| `pairing_connection/pairing_connection.cpp` | `adb_core/src/pairing_connection.cpp` | 配对包头/PeerInfo 状态机（M3a，阻塞式 `ITransport`，TLS exporter 由调用方传入） |
+| BoringSSL `crypto/curve25519/spake25519.cc` | `adb_core/src/spake2.cpp` + `ed25519_group.cpp` | SPAKE2 群运算与协议（M3a，Ed25519 群运算取自 TweetNaCl public domain） |
 | `daemon/auth.cpp`（参考） | — | 设备侧验证逻辑，用于对照签名/公钥校验语义 |
 | `client/usb_libusb.cpp`、`transport_usb.cpp` | `adb_usb/` | 仅参考 USB 传输语义（interface class 0xff/0x42/0x01，bulk 端点），实现在 ESP-IDF `usb_host` 上重写 |
 
