@@ -206,7 +206,7 @@ static std::string pair_shown_payload;
 static uint16_t *qr_buf = nullptr;
 static uint8_t qr_temp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
 static uint8_t qr_code[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
-static constexpr int kQrTargetPx = 190;
+static constexpr int kQrTargetPx = 205;
 static constexpr int kQrMaxPx = 300;
 static constexpr int kQrMaxVersion = 10;
 static constexpr int kQrY = 74;
@@ -1038,6 +1038,8 @@ static void show_device(int id) {
   auto *s = make_screen();
   dev_name = make_label(s, d->name.c_str(), FONT_TITLE, COL_TEXT, kHeaderW,
                         kHeaderY);
+  lv_label_set_long_mode(dev_name, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_height(dev_name, 24);
   dev_sub = make_label(s, (d->transport + " · " + d->endpoint).c_str(),
                        FONT_BODY, COL_MUTED, 300, 74);
   dev_info_box = lv_obj_create(s);
@@ -1168,6 +1170,8 @@ static void show_actions(int id) {
   auto *s = make_screen();
   make_header(s, "快捷操作");
   act_dev_lbl = make_label(s, d->name.c_str(), FONT_BODY, COL_MUTED, 320, 74);
+  lv_label_set_long_mode(act_dev_lbl, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_height(act_dev_lbl, 24);
   auto *scroll = lv_obj_create(s);
   lv_obj_set_size(scroll, kPanelW, 276);
   lv_obj_align(scroll, LV_ALIGN_TOP_MID, 0, 104);
@@ -2310,6 +2314,8 @@ static void show_files(int id, bool show_latest) {
   auto *s = make_screen();
   make_header(s, "文件传输");
   files_tf_lbl = make_label(s, "TF 卡：...", FONT_SMALL, COL_MUTED, 280, 74);
+  lv_label_set_long_mode(files_tf_lbl, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_height(files_tf_lbl, 40);
   files_bar = lv_bar_create(s);
   lv_obj_set_size(files_bar, 260, 14);
   lv_obj_align(files_bar, LV_ALIGN_TOP_MID, 0, 120);
@@ -2533,7 +2539,7 @@ static void update_shell_screen() {
     } else {
       s = st.exit_known ? ("完成 exit=" + std::to_string(st.exit_code))
                         : "完成（退出码未知）";
-      col = COL_SUCCESS;
+      col = (st.exit_known && st.exit_code == 0) ? COL_SUCCESS : COL_WARN;
     }
     if (s != shell_status_text) {
       shell_status_text = s;
@@ -2565,6 +2571,8 @@ static void show_shell(int id) {
   auto *s = make_screen();
   shell_title = make_header(s, "Shell");
   shell_dev_lbl = make_label(s, d->name.c_str(), FONT_BODY, COL_MUTED, 280, 74);
+  lv_label_set_long_mode(shell_dev_lbl, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_height(shell_dev_lbl, 24);
   shell_out_cont = lv_obj_create(s);
   lv_obj_set_size(shell_out_cont, kRowW, 156);
   lv_obj_align(shell_out_cont, LV_ALIGN_TOP_MID, 0, 100);
@@ -2682,7 +2690,7 @@ static void update_pair_screen() {
       std::string p = "P: " + snap.password;
       lv_obj_set_style_text_font(pair_pwd, FONT_BODY, 0);
       lv_label_set_text(pair_pwd, p.c_str());
-      lv_obj_align(pair_pwd, LV_ALIGN_TOP_MID, 0, 268);
+      lv_obj_align(pair_pwd, LV_ALIGN_TOP_MID, 0, 282);
     }
   }
   if (pair_status) {
@@ -2727,8 +2735,8 @@ static void show_pair() {
   pair_qr = lv_canvas_create(s);
   lv_obj_set_size(pair_qr, kQrTargetPx, kQrTargetPx);
   lv_obj_align(pair_qr, LV_ALIGN_TOP_MID, 0, kQrY);
-  pair_pwd = make_label(s, "P: ------", FONT_BODY, COL_MUTED, 320, 268);
-  make_text_box(s, 300, 44, 292, &pair_status, FONT_SMALL, COL_MUTED, 290,
+  pair_pwd = make_label(s, "P: ------", FONT_BODY, COL_MUTED, 320, 282);
+  make_text_box(s, 300, 34, 304, &pair_status, FONT_SMALL, COL_MUTED, 290,
                 "等待手机扫码...");
   auto *row = lv_obj_create(s);
   lv_obj_set_size(row, 268, kBtnH);
