@@ -11,6 +11,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v5.5.5-orange.svg)](https://docs.espressif.com/projects/esp-idf/en/v5.5.5/)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)](#)
+[![Website](https://img.shields.io/badge/website-congduan.github.io%2Fesp32--adb--host-4c8dff.svg)](https://congduan.github.io/esp32-adb-host/)
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 

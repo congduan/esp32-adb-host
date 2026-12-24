@@ -10,6 +10,7 @@
 [![Release](https://img.shields.io/github/v/release/congduan/esp32-adb-host?include_prereleases&sort=semver)](https://github.com/congduan/esp32-adb-host/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v5.5.5-orange.svg)](https://docs.espressif.com/projects/esp-idf/en/v5.5.5/)
+[![Website](https://img.shields.io/badge/website-congduan.github.io%2Fesp32--adb--host-4c8dff.svg)](https://congduan.github.io/esp32-adb-host/)
 
 [English](README.md) · **简体中文**
 
