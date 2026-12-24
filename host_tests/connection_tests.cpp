@@ -1,4 +1,5 @@
 #include "adb_connection.h"
+#include "mbedtls_compat.h"
 #include "shell_protocol.h"
 #include <algorithm>
 #include <deque>
@@ -33,8 +34,8 @@ class FakeTransport : public ITransport {
       auto pem = key.export_pem();
       mbedtls_pk_context pk;
       mbedtls_pk_init(&pk);
-      check(!mbedtls_pk_parse_key(&pk, (const unsigned char *)pem.c_str(),
-                                  pem.size() + 1, nullptr, 0));
+      check(!test_pk_parse_private_key(&pk, (const unsigned char *)pem.c_str(),
+                                       pem.size() + 1));
       Bytes token(20, 42);
       check(!mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA1, token.data(), 20,
                                p.data.data(), p.data.size()));

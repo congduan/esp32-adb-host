@@ -1,4 +1,5 @@
 #include "adb_crypto.h"
+#include "mbedtls_compat.h"
 #include <cstring>
 #include <iostream>
 #include <mbedtls/base64.h>
@@ -22,12 +23,11 @@ int main() {
   check(sig.size() == 256 && sig == c.adb_sign_token(token));
   mbedtls_pk_context pk;
   mbedtls_pk_init(&pk);
-  check(!mbedtls_pk_parse_key(&pk, (const unsigned char *)pem.c_str(),
-                              pem.size() + 1, nullptr, 0));
+  check(!test_pk_parse_private_key(&pk, (const unsigned char *)pem.c_str(),
+                                   pem.size() + 1));
   auto *r = mbedtls_pk_rsa(pk);
-  check(!mbedtls_rsa_pkcs1_verify(r, nullptr, nullptr, MBEDTLS_RSA_PUBLIC,
-                                  MBEDTLS_MD_SHA1, 20, token.data(),
-                                  sig.data()));
+  check(!test_rsa_pkcs1_verify(r, MBEDTLS_MD_SHA1, token.data(), 20,
+                               sig.data()));
   unsigned char raw[256];
   check(!mbedtls_rsa_public(r, sig.data(), raw));
   check(raw[0] == 0 && raw[1] == 1);
@@ -38,9 +38,8 @@ int main() {
                                   3,    2,    0x1a, 5, 0, 4, 0x14};
   check(!memcmp(raw + 221, prefix, 15) && !memcmp(raw + 236, token.data(), 20));
   token[0] ^= 1;
-  check(mbedtls_rsa_pkcs1_verify(r, nullptr, nullptr, MBEDTLS_RSA_PUBLIC,
-                                 MBEDTLS_MD_SHA1, 20, token.data(),
-                                 sig.data()) != 0);
+  check(test_rsa_pkcs1_verify(r, MBEDTLS_MD_SHA1, token.data(), 20,
+                              sig.data()) != 0);
   auto pub = c.encode_adb_public_key();
   auto split = pub.find(' ');
   check(pub.substr(split) == " esp32-adb-host");
@@ -61,14 +60,13 @@ int main() {
   check(!mbedtls_mpi_read_binary_le(&N, b + 8, 256));
   check(!mbedtls_mpi_read_binary_le(&E, b + 520, 4));
   mbedtls_rsa_context restored;
-  mbedtls_rsa_init(&restored, MBEDTLS_RSA_PKCS_V15, MBEDTLS_MD_SHA1);
+  test_rsa_init_ctx(&restored);
   check(!mbedtls_rsa_import(&restored, &N, nullptr, nullptr, nullptr, &E));
   check(!mbedtls_rsa_complete(&restored) &&
         !mbedtls_rsa_check_pubkey(&restored));
   token[0] ^= 1;
-  check(!mbedtls_rsa_pkcs1_verify(&restored, nullptr, nullptr,
-                                  MBEDTLS_RSA_PUBLIC, MBEDTLS_MD_SHA1, 20,
-                                  token.data(), sig.data()));
+  check(!test_rsa_pkcs1_verify(&restored, MBEDTLS_MD_SHA1, token.data(), 20,
+                               sig.data()));
   mbedtls_rsa_free(&restored);
   mbedtls_mpi_free(&N);
   mbedtls_mpi_free(&E);
