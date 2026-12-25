@@ -80,7 +80,7 @@ software vs. what needs real hardware is tracked honestly in `docs/m*-notes.md`;
 M5a adds an in-app system logs page and error-log capture (software/firmware
 build/CI passed, hardware validation pending; see `docs/m5a-notes.md`).
 
-> **Release `v0.1.0` is a developer preview.** Plaintext TCP ADB works for
+> **Release `v0.2.0` is a developer preview.** Plaintext TCP ADB works for
 > devices with `adb tcpip 5555` enabled; Android 11+ wireless debugging uses the
 > TLS 1.3 + SPAKE2 pairing path implemented in M3b (software/build passed,
 > hardware validation pending). USB-OTG host needs external 5 V VBUS (see below).

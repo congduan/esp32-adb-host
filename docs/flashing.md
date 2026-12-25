@@ -71,13 +71,17 @@ flashing, press RESET to boot normally.
 - **ADB key**: an RSA-2048 key is generated on first boot (takes a few seconds)
   and stored in NVS; the public-key fingerprint is shown on the device page.
 
-## What works in this release (v0.1.0 preview)
+## What works in this release (v0.2.0 preview)
 
 - Plaintext Wi-Fi ADB: phones that have `adb tcpip 5555` enabled (or whose
   wireless debugging exposes a plain port) can be connected from the device list.
-- QR pairing screen and mDNS discovery are included; the TLS + SPAKE2 pairing
-  handshake that actually completes Android 11+ wireless debugging is landing in
-  M3b (see [ROADMAP](../ROADMAP.md)).
+- QR pairing screen, 6-digit pairing code and mDNS discovery are included; the
+  TLS 1.3 + SPAKE2 pairing handshake that completes Android 11+ wireless
+  debugging is implemented in firmware (software/build passed, hardware
+  validation pending — see [ROADMAP](../ROADMAP.md)).
+- Quick actions, sync push/pull to the TF card, the settings page and the
+  in-app system logs page are included (software/build passed, hardware
+  validation pending).
 - USB-OTG host needs **external 5 V VBUS** wired to the phone — see
   [hardware.md](hardware.md).
 

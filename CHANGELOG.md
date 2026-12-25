@@ -6,6 +6,17 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+_No unreleased changes._
+
+## [0.2.0] - 2026-12-25
+
+Second tagged build. Adds sync file transfer with TF-card storage, device
+feature negotiation with 64 KiB transfer payloads, the round-screen visual
+polish pass, the application settings page and the in-app system logs page.
+Software, host tests (8 suites), firmware build and CI passed; hardware
+validation is still pending for every display, touch, USB and Wi-Fi path (see
+`ROADMAP.md` and `docs/m*-notes.md`).
+
 ### Added
 
 - M5a in-app system logs page and error observability: a fixed 64-entry ring
@@ -30,6 +41,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- M5a third-review fixes: the Logs row recycler now retries a timed-out row
+  read on the next 30 ms tick even when the buffer generation is unchanged, so
+  a hidden gap is not cached until the next log line arrives; the
+  unterminated-fragment header probe skips leading ANSI CSI sequences with a
+  cursor instead of copying into a 64 B stack buffer (keeping the vprintf hook
+  stack at its previous size); the 2-byte UTF-8 truncation host tests now
+  actually straddle the 124 B budget (software/host tests/build passed,
+  hardware validation pending; see `docs/m5a-notes.md`).
 - M5a second-review fixes: log line trimming now runs on the raw slice before
   the 127 B truncation, so padded lines are no longer short-truncated, turned
   into a bare ellipsis, or split mid-codepoint; `valid_utf8_seq()` no longer
