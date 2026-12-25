@@ -3,98 +3,52 @@
 #include "esp_log.h"
 #include "esp_log_level.h"
 #include "esp_log_timestamp.h"
-#include "esp_log_write.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <new>
-#include <string>
 
 // Memory budget and lock policy: see app_log.h.
 namespace {
 constexpr size_t kScratchBytes = adb::kLogLineMax * 2;  // 256 B
 SemaphoreHandle_t g_mutex = nullptr;
 adb::LogBuffer *g_buffer = nullptr;
-vprintf_like_t g_origin = nullptr;
+// Initialized to &vprintf so a concurrent hook invocation during publishing
+// always has a valid sink even before g_origin.store() completes.
+std::atomic<vprintf_like_t> g_origin{&vprintf};
 char g_partial[kScratchBytes] = {};
 size_t g_partial_len = 0;
 std::atomic<uint64_t> g_generation{0};
 std::atomic<size_t> g_count{0};
 std::atomic<bool> g_started{false};
 
-uint8_t level_from_char(char c) {
-  switch (c) {
-  case 'E':
-    return ESP_LOG_ERROR;
-  case 'W':
-    return ESP_LOG_WARN;
-  case 'I':
-    return ESP_LOG_INFO;
-  case 'D':
-    return ESP_LOG_DEBUG;
-  case 'V':
-    return ESP_LOG_VERBOSE;
-  default:
-    return ESP_LOG_INFO;
+// Must be called with g_mutex held. Never calls ESP_LOG*, never allocates:
+// strip_ansi and parse_log_header work on the caller's fixed-size scratch buf,
+// and LogBuffer::push sanitizes in place into LogLine::text.
+void push_line(const char *raw, size_t len) {
+  char clean[kScratchBytes];
+  size_t clean_len = adb::strip_ansi(raw, len, clean, sizeof(clean));
+  while (clean_len > 0 &&
+         (clean[clean_len - 1] == ' ' || clean[clean_len - 1] == '\r'))
+    --clean_len;
+  const char *start = clean;
+  while (clean_len > 0 && start[0] == '\r') {
+    ++start;
+    --clean_len;
   }
-}
-
-// Strip ANSI SGR/CSI sequences (CONFIG_LOG_COLORS may be enabled downstream).
-std::string strip_ansi(const char *s) {
-  std::string out;
-  out.reserve(std::strlen(s));
-  for (const char *p = s; *p;) {
-    if (*p == '\x1b' && p[1] == '[') {
-      p += 2;
-      while (*p && !(*p >= '@' && *p <= '~'))
-        ++p;
-      if (*p)
-        ++p;
-      continue;
-    }
-    out.push_back(*p++);
-  }
-  return out;
-}
-
-// Must be called with g_mutex held. Never calls ESP_LOG*, never allocates.
-void push_line(const char *raw) {
-  std::string s = strip_ansi(raw);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\r'))
-    s.pop_back();
-  while (!s.empty() && s.front() == '\r')
-    s.erase(s.begin(), s.begin() + 1);
 
   uint8_t level = ESP_LOG_INFO;
   uint32_t timestamp_ms = esp_log_timestamp();
-  // ESP_LOG_VERSION 1 formats as "E (1234) tag: message".
-  if (s.size() >= 2 && std::strchr("EWI DV", s[0]) && s[1] == ' ') {
-    level = level_from_char(s[0]);
-    size_t pos = 2;
-    if (pos < s.size() && s[pos] == '(') {
-      size_t close = s.find(')', pos + 1);
-      if (close != std::string::npos) {
-        std::string digits = s.substr(pos + 1, close - pos - 1);
-        if (!digits.empty() &&
-            std::all_of(digits.begin(), digits.end(),
-                        [](char c) { return c >= '0' && c <= '9'; })) {
-          unsigned long v = std::strtoul(digits.c_str(), nullptr, 10);
-          timestamp_ms = static_cast<uint32_t>(v);
-        }
-        pos = close + 1;
-        if (pos < s.size() && s[pos] == ' ')
-          ++pos;
-      }
-    }
-    s = s.substr(pos);
-  }
-  if (s.empty())
+  size_t consumed = adb::parse_log_header(start, clean_len, level, timestamp_ms);
+  size_t text_len = clean_len - consumed;
+  if (text_len == 0)
     return;  // skip blank lines and bare newline fragments
-  g_buffer->push(level, timestamp_ms, s);
+  g_buffer->push(level, timestamp_ms, start + consumed, text_len);
   g_count.store(g_buffer->count(), std::memory_order_relaxed);
   g_generation.store(g_buffer->generation(), std::memory_order_release);
 }
@@ -102,12 +56,17 @@ void push_line(const char *raw) {
 // Re-entrant vprintf hook installed via esp_log_set_vprintf(). The original
 // vprintf (normally &vprintf -> UART0) is called first, outside our mutex.
 int log_vprintf_hook(const char *fmt, va_list args) {
-  if (!g_origin)
-    return 0;
+  vprintf_like_t orig = g_origin.load(std::memory_order_acquire);
+  if (!orig)
+    orig = &vprintf;
   va_list copy;
   va_copy(copy, args);
-  int written = g_origin(fmt, copy);
+  int written = orig(fmt, copy);
   va_end(copy);
+  // Never touch a FreeRTOS mutex from an ISR or before the scheduler runs.
+  if (xPortInIsrContext() ||
+      xTaskGetSchedulerState() != taskSCHEDULER_RUNNING)
+    return written;
   if (!g_buffer || !g_mutex)
     return written;
 
@@ -119,22 +78,40 @@ int log_vprintf_hook(const char *fmt, va_list args) {
   if (xSemaphoreTake(g_mutex, 0) != pdTRUE)
     return written;  // contended: preserve UART output, drop capture
 
+  // Do not concatenate an unterminated fragment with the next standard log
+  // header; flush the stale fragment first so its level/timestamp is not lost.
+  if (g_partial_len > 0) {
+    uint8_t lvl = 0;
+    uint32_t ts = 0;
+    if (adb::parse_log_header(buf, len, lvl, ts) > 0) {
+      g_partial[g_partial_len] = '\0';
+      push_line(g_partial, g_partial_len);
+      g_partial_len = 0;
+    }
+  }
   for (size_t i = 0; i < len; ++i) {
     char c = buf[i];
     if (c == '\n') {
       g_partial[g_partial_len] = '\0';
-      push_line(g_partial);
+      push_line(g_partial, g_partial_len);
       g_partial_len = 0;
     } else if (g_partial_len + 1 < sizeof(g_partial)) {
       g_partial[g_partial_len++] = c;
     } else {
       // Overlong fragment: flush a truncated line and restart with this byte.
       g_partial[g_partial_len] = '\0';
-      push_line(g_partial);
+      push_line(g_partial, g_partial_len);
       g_partial_len = 0;
       if (c != '\r')
         g_partial[g_partial_len++] = c;
     }
+  }
+  // vsnprintf truncation dropped the trailing '\n': flush immediately instead
+  // of leaving this line stranded in g_partial until the next log arrives.
+  if (static_cast<size_t>(n) >= sizeof(buf) && g_partial_len > 0) {
+    g_partial[g_partial_len] = '\0';
+    push_line(g_partial, g_partial_len);
+    g_partial_len = 0;
   }
   xSemaphoreGive(g_mutex);
   return written;
@@ -147,9 +124,9 @@ void app_log_start() {
     return;
   void *mem = heap_caps_malloc(sizeof(adb::LogBuffer), MALLOC_CAP_SPIRAM);
   if (!mem) {
-    esp_log_write(ESP_LOG_WARN, "applog",
-                  "PSRAM allocation failed (%u B); in-app log capture disabled\n",
-                  static_cast<unsigned>(sizeof(adb::LogBuffer)));
+    ESP_LOGW("applog",
+             "PSRAM allocation failed (%u B); in-app log capture disabled",
+             static_cast<unsigned>(sizeof(adb::LogBuffer)));
     return;
   }
   g_buffer = new (mem) adb::LogBuffer();
@@ -158,22 +135,20 @@ void app_log_start() {
     g_buffer->~LogBuffer();
     heap_caps_free(mem);
     g_buffer = nullptr;
-    esp_log_write(ESP_LOG_WARN, "applog",
-                  "log mutex creation failed; in-app log capture disabled\n");
+    ESP_LOGW("applog", "log mutex creation failed; in-app log capture disabled");
     return;
   }
-  g_origin = esp_log_set_vprintf(log_vprintf_hook);
-  if (g_origin == log_vprintf_hook) {
-    esp_log_set_vprintf(g_origin ? g_origin : &vprintf);
-    g_origin = nullptr;
-    esp_log_write(ESP_LOG_WARN, "applog",
-                  "vprintf hook already installed; capture not changed\n");
+  vprintf_like_t prev = esp_log_set_vprintf(log_vprintf_hook);
+  if (prev == log_vprintf_hook) {
+    esp_log_set_vprintf(&vprintf);
+    g_origin.store(&vprintf, std::memory_order_release);
+    ESP_LOGW("applog", "vprintf hook already installed; capture not changed");
     return;
   }
-  esp_log_write(ESP_LOG_INFO, "applog",
-                "log capture active: %u lines x %u B in PSRAM\n",
-                static_cast<unsigned>(adb::kLogCapacity),
-                static_cast<unsigned>(adb::kLogLineMax));
+  g_origin.store(prev ? prev : &vprintf, std::memory_order_release);
+  ESP_LOGI("applog", "log capture active: %u lines x %u B in PSRAM",
+           static_cast<unsigned>(adb::kLogCapacity),
+           static_cast<unsigned>(adb::kLogLineMax));
 }
 
 uint64_t app_log_generation() {

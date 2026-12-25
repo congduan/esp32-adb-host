@@ -1226,6 +1226,7 @@ void DeviceManager::do_shell(const std::string &cmd, uint32_t seq) {
     }
   }
   bool alive = transport && transport->is_connected();
+  bool log_shell_failure = false;
   {
     std::lock_guard<std::mutex> g(lock);
     if (shell.seq == seq) {
@@ -1239,10 +1240,12 @@ void DeviceManager::do_shell(const std::string &cmd, uint32_t seq) {
         shell.error.clear();
       } else {
         shell.error = err;
-        ESP_LOGW(TAG, "shell failed (seq=%u): %s", seq, err.c_str());
+        log_shell_failure = true;
       }
     }
   }
+  if (log_shell_failure)
+    ESP_LOGW(TAG, "shell failed (seq=%u): %s", seq, err.c_str());
   if (!ok && !alive) {
     if (transport)
       transport->close();
@@ -1634,7 +1637,8 @@ void DeviceManager::do_file(const FileRequest &req, uint32_t seq) {
       file.message = msg;
     }
   }
-  if (!ok)
+  // Cancellation is a user action, not a failure; log only genuine failures.
+  if (!ok && !cancelled)
     ESP_LOGW(TAG, "file transfer failed (seq=%u): %s", seq, err.c_str());
   if (!ok && !alive) {
     if (transport)

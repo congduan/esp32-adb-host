@@ -6,9 +6,10 @@
 // In-app log capture for the Logs UI screen.
 //
 // Memory budget:
-//   - adb::LogBuffer: 64 * 136 B = 8704 B in PSRAM (MALLOC_CAP_SPIRAM),
-//     allocated once in app_log_start() because it exceeds the 4 KiB
-//     internal-RAM threshold. On PSRAM allocation failure capture is disabled.
+//   - adb::LogBuffer: 64 * 136 B = 8704 B lines + 16 B metadata = 8720 B in
+//     PSRAM (MALLOC_CAP_SPIRAM), allocated once in app_log_start() because it
+//     exceeds the 4 KiB internal-RAM threshold. On PSRAM allocation failure
+//     capture is disabled.
 //   - Static DRAM scratch: 256 B partial-line accumulator + at most 256 B
 //     stack formatting buffer in the vprintf hook. No malloc/free on the log
 //     path; log lines are fixed-size copies.

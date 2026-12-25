@@ -52,7 +52,8 @@ void PairingManager::start_qr() {
   error_.clear();
   state_ = PairingState::WaitingScan;
   ++generation_;
-  ESP_LOGI(TAG, "QR pairing: %s", payload.c_str());
+  // Never log payload_: it contains the plaintext 16-byte QR pairing password.
+  ESP_LOGI(TAG, "QR pairing started (session=%s)", s.c_str());
 }
 
 void PairingManager::start_code(const std::string& digits) {
