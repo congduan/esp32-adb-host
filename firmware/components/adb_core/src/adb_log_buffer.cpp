@@ -12,11 +12,16 @@
 #include "adb_log_buffer.h"
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace adb {
 namespace {
 
-// Length of a UTF-8 lead byte, or 0 for a stray continuation/invalid byte.
+constexpr char kEllipsis[] = "\xe2\x80\xa6";  // UTF-8 "..." (3 bytes)
+constexpr size_t kEllipsisLen = sizeof(kEllipsis) - 1;
+constexpr size_t kVisibleMax = kLogLineMax - 1;
+
+// Length of a UTF-8 lead byte, or 1 for a stray continuation/invalid byte.
 size_t utf8_lead_len(unsigned char c) {
   if (c >= 0xC2 && c <= 0xDF)
     return 2;
@@ -27,91 +32,178 @@ size_t utf8_lead_len(unsigned char c) {
   return 1;
 }
 
-bool valid_utf8_seq(const std::string &s, size_t pos, size_t len) {
-  if (pos + len > s.size())
+// RFC 3629 validation: rejects overlong encodings (E0 80..9F, F0 80..8F),
+// UTF-16 surrogates (ED A0..BF) and code points > U+10FFFF (F4 90..BF).
+bool valid_utf8_seq(const char *s, size_t pos, size_t len, size_t total) {
+  if (pos + len > total)
     return false;
-  for (size_t i = 1; i < len; ++i) {
+  unsigned char lead = static_cast<unsigned char>(s[pos]);
+  unsigned char second = static_cast<unsigned char>(s[pos + 1]);
+  if (len >= 2) {
+    bool bad_second = false;
+    if (lead == 0xE0)
+      bad_second = second < 0xA0;
+    else if (lead == 0xED)
+      bad_second = second > 0x9F;
+    else if (lead == 0xF0)
+      bad_second = second < 0x90;
+    else if (lead == 0xF4)
+      bad_second = second > 0x8F;
+    if (bad_second || (second & 0xC0) != 0x80)
+      return false;
+  }
+  for (size_t i = 2; i < len; ++i) {
     if ((static_cast<unsigned char>(s[pos + i]) & 0xC0) != 0x80)
       return false;
   }
   return true;
 }
 
-// Replace malformed UTF-8 bytes with '?' so stored text never contains a
-// dangling lead byte or stray continuation byte.
-std::string sanitize_utf8(const std::string &s) {
-  std::string out;
-  out.reserve(s.size());
+// Replace malformed UTF-8 bytes with '?' in place (1:1 byte length), so stored
+// text never contains a dangling lead byte or stray continuation byte.
+void sanitize_utf8_inplace(char *s, size_t len) {
   size_t pos = 0;
-  while (pos < s.size()) {
+  while (pos < len) {
     unsigned char lead = static_cast<unsigned char>(s[pos]);
-    size_t len = utf8_lead_len(lead);
-    if (len == 1 && lead >= 0x80) {
-      out.push_back('?');
-      ++pos;
+    size_t n = utf8_lead_len(lead);
+    if (n == 1 && lead >= 0x80) {
+      s[pos++] = '?';
       continue;
     }
-    if (!valid_utf8_seq(s, pos, len)) {
-      out.push_back('?');
-      ++pos;
+    if (!valid_utf8_seq(s, pos, n, len)) {
+      s[pos++] = '?';
       continue;
     }
-    out.append(s, pos, len);
-    pos += len;
+    pos += n;
   }
-  return out;
 }
 
-// Keep at most `limit` bytes without splitting a UTF-8 code point.
-// Input is assumed to be valid UTF-8 (from sanitize_utf8).
-std::string truncate_utf8(const std::string &s, size_t limit) {
-  std::string out;
-  out.reserve(limit);
+// Largest prefix of `len` bytes that stays within `limit` without splitting a
+// UTF-8 code point. Input is assumed to be valid UTF-8.
+size_t truncate_utf8_len(const char *s, size_t len, size_t limit) {
   size_t pos = 0;
-  while (pos < s.size()) {
-    size_t len = utf8_lead_len(static_cast<unsigned char>(s[pos]));
-    if (out.size() + len > limit)
+  while (pos < len) {
+    size_t n = utf8_lead_len(static_cast<unsigned char>(s[pos]));
+    if (pos + n > limit)
       break;
-    out.append(s, pos, len);
-    pos += len;
+    pos += n;
   }
-  return out;
+  return pos;
 }
 
 }  // namespace
 
-void LogBuffer::push(uint8_t level, uint32_t timestamp_ms,
-                     const std::string &raw) {
-  std::string clean;
-  clean.reserve(std::min(raw.size(), kLogLineMax * 2));
-  for (unsigned char c : raw) {
-    if (c == 0)
-      continue;  // NUL is dropped
-    if (c < 0x20 || c == 0x7F)
-      clean.push_back(' ');
+size_t strip_ansi(const char *raw, size_t len, char *out, size_t out_cap) {
+  if (out_cap == 0)
+    return 0;
+  size_t n = 0;
+  for (size_t i = 0; i < len; ++i) {
+    if (raw[i] == '\x1b' && i + 1 < len && raw[i + 1] == '[') {
+      i += 2;
+      while (i < len && !(raw[i] >= '@' && raw[i] <= '~'))
+        ++i;
+      continue;  // for-loop ++i skips the CSI final byte
+    }
+    if (n + 1 >= out_cap)
+      break;
+    out[n++] = raw[i];
+  }
+  out[n] = '\0';
+  return n;
+}
+
+size_t parse_log_header(const char *line, size_t len, uint8_t &level,
+                        uint32_t &timestamp_ms) {
+  if (len < 2)
+    return 0;
+  uint8_t parsed = 0;
+  switch (line[0]) {
+  case 'E':
+    parsed = 1;
+    break;
+  case 'W':
+    parsed = 2;
+    break;
+  case 'I':
+    parsed = 3;
+    break;
+  case 'D':
+    parsed = 4;
+    break;
+  case 'V':
+    parsed = 5;
+    break;
+  default:
+    return 0;
+  }
+  if (line[1] != ' ')
+    return 0;
+  size_t pos = 2;
+  if (pos >= len || line[pos] != '(')
+    return 0;
+  ++pos;
+  const size_t digits_start = pos;
+  uint32_t value = 0;
+  while (pos < len && line[pos] >= '0' && line[pos] <= '9') {
+    uint32_t digit = static_cast<uint32_t>(line[pos] - '0');
+    const uint32_t kMax = std::numeric_limits<uint32_t>::max();
+    if (value > (kMax - digit) / 10)
+      value = kMax;
     else
-      clean.push_back(static_cast<char>(c));
+      value = value * 10 + digit;
+    ++pos;
   }
-  size_t first = 0;
-  size_t last = clean.size();
-  while (first < last && clean[first] == ' ')
-    ++first;
-  while (last > first && clean[last - 1] == ' ')
-    --last;
-  clean = sanitize_utf8(clean.substr(first, last - first));
+  if (pos == digits_start || pos >= len || line[pos] != ')')
+    return 0;
+  ++pos;
+  if (pos < len && line[pos] == ' ')
+    ++pos;
+  level = parsed;
+  timestamp_ms = value;
+  return pos;
+}
 
-  const size_t kVisibleMax = kLogLineMax - 1;
-  if (clean.size() > kVisibleMax) {
-    // "\xe2\x80\xa6" is the UTF-8 ellipsis (3 bytes).
-    const char kEllipsis[] = "\xe2\x80\xa6";
-    clean = truncate_utf8(clean, kVisibleMax - 3) + kEllipsis;
-  }
-
+void LogBuffer::push(uint8_t level, uint32_t timestamp_ms, const char *raw,
+                     size_t len) {
   LogLine line{};
   line.level = level;
   line.timestamp_ms = timestamp_ms;
-  std::memcpy(line.text, clean.data(), clean.size());
-  line.text[clean.size()] = '\0';
+
+  // Keep only the first kVisibleMax sanitized bytes; any further non-NUL byte
+  // means the line must be ellipsized. This is equivalent to sanitizing the
+  // whole string first because truncation happens at <= kVisibleMax - 3 bytes.
+  size_t n = 0;
+  bool overflow = false;
+  for (size_t i = 0; i < len; ++i) {
+    unsigned char c = static_cast<unsigned char>(raw[i]);
+    if (c == 0)
+      continue;  // NUL is dropped
+    if (n < kVisibleMax) {
+      line.text[n++] = (c < 0x20 || c == 0x7F) ? ' ' : static_cast<char>(c);
+    } else {
+      overflow = true;
+      break;
+    }
+  }
+  size_t first = 0;
+  size_t last = n;
+  while (first < last && line.text[first] == ' ')
+    ++first;
+  if (!overflow)
+    while (last > first && line.text[last - 1] == ' ')
+      --last;
+  if (first > 0)
+    std::memmove(line.text, line.text + first, last - first);
+  n = last - first;
+  line.text[n] = '\0';
+
+  sanitize_utf8_inplace(line.text, n);
+  if (overflow) {
+    const size_t cut = truncate_utf8_len(line.text, n, kVisibleMax - kEllipsisLen);
+    line.text[cut] = '\0';
+    std::memcpy(line.text + cut, kEllipsis, kEllipsisLen);
+    line.text[cut + kEllipsisLen] = '\0';
+  }
 
   if (count_ < kLogCapacity) {
     lines_[(head_ + count_) % kLogCapacity] = line;

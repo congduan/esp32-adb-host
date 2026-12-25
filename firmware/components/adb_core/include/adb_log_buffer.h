@@ -21,7 +21,8 @@ namespace adb {
 //
 // Layout budget: kLogLineMax = 128 bytes (127 visible chars + NUL),
 // sizeof(LogLine) = 136 bytes (1 level + 3 padding + 4 timestamp + 128 text),
-// kLogCapacity = 64 lines -> 64 * 136 = 8704 bytes (8.5 KiB) total.
+// kLogCapacity = 64 lines -> 64 * 136 = 8704 bytes of lines, plus 16 bytes of
+// head_/count_/generation_ metadata = 8720 bytes total.
 // Because this exceeds the 4 KiB internal-RAM threshold, firmware callers
 // allocate the LogBuffer instance in PSRAM (see app_log.cpp).
 //
@@ -37,14 +38,34 @@ struct LogLine {
   char text[kLogLineMax] = {};
 };
 
+// Pure, allocation-free ANSI CSI/SGR stripping helpers for the log path.
+// Strips raw[0..len) into out[0..out_cap), NUL-terminates the result, and
+// returns the number of bytes written (excluding the NUL).
+size_t strip_ansi(const char *raw, size_t len, char *out, size_t out_cap);
+
+// ESP_LOG_VERSION=1 header: "X (1234) tag: msg" where X is E/W/I/D/V.
+// `level` uses the numeric ESP-IDF log levels (1..5). Returns the number of
+// header bytes consumed (level letter, space, '(', decimal digits, ')',
+// optional space) only when the complete "X (<digits>)" prefix is present;
+// otherwise returns 0 and leaves level/timestamp_ms unchanged.
+size_t parse_log_header(const char *line, size_t len, uint8_t &level,
+                        uint32_t &timestamp_ms);
+
 class LogBuffer {
  public:
-  // Sanitizes raw: drops NUL, replaces CR/LF/TAB and other control characters
-  // with a space, trims leading/trailing spaces, and truncates long lines on a
-  // UTF-8 code point boundary with a trailing "..." ellipsis (total <=
-  // kLogLineMax - 1 visible bytes). Empty lines are stored as empty text.
-  // Every push increments generation(), including when the ring wraps.
-  void push(uint8_t level, uint32_t timestamp_ms, const std::string &raw);
+  // Zero-allocation core: all sanitization runs in-place in the destination
+  // LogLine. Sanitizes raw: drops NUL, replaces CR/LF/TAB and other control
+  // characters with a space, trims leading/trailing spaces, replaces malformed
+  // UTF-8 with '?', and truncates overlong lines on a UTF-8 code point boundary
+  // with a trailing "..." ellipsis (total <= kLogLineMax - 1 visible bytes).
+  // Empty lines are stored as empty text. Every push increments generation(),
+  // including when the ring wraps.
+  void push(uint8_t level, uint32_t timestamp_ms, const char *raw, size_t len);
+
+  // Convenience overload for host tests; delegates to the zero-allocation API.
+  void push(uint8_t level, uint32_t timestamp_ms, const std::string &raw) {
+    push(level, timestamp_ms, raw.data(), raw.size());
+  }
 
   size_t count() const { return count_; }
   size_t capacity() const { return kLogCapacity; }

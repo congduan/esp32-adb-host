@@ -9,9 +9,6 @@ static void check(bool b, const char *what) {
   if (!b)
     throw std::runtime_error(std::string("log test failed: ") + what);
 }
-static std::string visible(const std::string &s) {
-  return std::string(s.data(), s.size());
-}
 int main() {
   check(kLogLineMax == 128, "line max");
   check(kLogCapacity == 64, "capacity");
@@ -151,6 +148,121 @@ int main() {
   stress.clear();
   check(stress.count() == 0 && stress.generation() == total + 1,
         "stress clear");
+
+  // Explicit (const char*, size_t) API equivalence with the std::string
+  // overload, including a non-NUL-terminated slice with embedded NUL.
+  LogBuffer api;
+  const std::string raw("  a\x01" "b\0" "c  ", 10);
+  api.push(2, 77, raw);
+  LogLine line2{};
+  check(api.at(0, line2) && line2.level == 2 && line2.timestamp_ms == 77 &&
+            std::string(line2.text) == "a bc",
+        "std::string overload");
+  api.push(2, 77, raw.data(), raw.size());
+  check(api.at(0, line2) && line2.level == 2 && line2.timestamp_ms == 77 &&
+            std::string(line2.text) == "a bc",
+        "ptr/len overload equivalent");
+  const char unterminated[] = {'x', 'y', 'z', 'Q'};
+  api.push(3, 78, unterminated, 3);
+  check(api.at(0, line2) && std::string(line2.text) == "xyz",
+        "ptr/len respects explicit length");
+
+  // Truncated UTF-8 at end of string (2-byte lead alone, partial 3-byte).
+  LogBuffer utf;
+  utf.push(3, 1, "\xc3", 1);
+  check(utf.at(0, line2) && std::string(line2.text) == "?",
+        "truncated 2-byte lead replaced");
+  utf.push(3, 2, "\xe4\xb8", 2);
+  check(utf.at(0, line2) && std::string(line2.text) == "??",
+        "truncated 3-byte tail replaced");
+  utf.push(3, 3, "\xc3\xa9", 2);
+  check(utf.at(0, line2) && std::string(line2.text) == "\xc3\xa9",
+        "complete 2-byte sequence preserved");
+  utf.push(3, 4, "\xe4\xb8\xad\xf0", 4);
+  check(utf.at(0, line2) && std::string(line2.text) == "\xe4\xb8\xad?",
+        "truncated 4-byte tail replaced");
+
+  // RFC 3629: overlong encodings, surrogates, > U+10FFFF rejected; valid
+  // boundary code points preserved.
+  utf.push(3, 5, "\xe0\x80\xaf", 3);
+  check(utf.at(0, line2) && std::string(line2.text) == "???",
+        "overlong 3-byte rejected");
+  utf.push(3, 6, "\xed\xa0\x80", 3);
+  check(utf.at(0, line2) && std::string(line2.text) == "???",
+        "UTF-16 surrogate rejected");
+  utf.push(3, 7, "\xf0\x80\x80\xaf", 4);
+  check(utf.at(0, line2) && std::string(line2.text) == "????",
+        "overlong 4-byte rejected");
+  utf.push(3, 8, "\xf4\x90\x80\x80", 4);
+  check(utf.at(0, line2) && std::string(line2.text) == "????",
+        "code point above U+10FFFF rejected");
+  const char valid_bounds[] = "\xe0\xa0\x80\xed\x9f\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf";
+  utf.push(3, 9, valid_bounds, sizeof(valid_bounds) - 1);
+  check(utf.at(0, line2) && std::string(line2.text) == valid_bounds,
+        "RFC 3629 boundary code points preserved");
+
+  // Full ring wrap (head_ != 0), then clear(), then push(): no stale lines.
+  LogBuffer wrap_clear;
+  for (size_t i = 0; i < kLogCapacity + 5; ++i)
+    wrap_clear.push(1, static_cast<uint32_t>(i), "wrap-" + std::to_string(i));
+  check(wrap_clear.at(0, line2) &&
+            std::string(line2.text) == "wrap-" + std::to_string(kLogCapacity + 4),
+        "ring wrapped");
+  const uint64_t gen_wrapped = wrap_clear.generation();
+  wrap_clear.clear();
+  check(wrap_clear.count() == 0 && wrap_clear.generation() == gen_wrapped + 1,
+        "clear after wrap");
+  wrap_clear.push(4, 999, "fresh");
+  check(wrap_clear.count() == 1 && wrap_clear.generation() == gen_wrapped + 2 &&
+            wrap_clear.at(0, line2) && line2.level == 4 &&
+            line2.timestamp_ms == 999 && std::string(line2.text) == "fresh" &&
+            !wrap_clear.at(1, line2),
+        "push after clear following wrap has no stale lines");
+  check(wrap_clear.snapshot(snap, kLogCapacity) == 1 &&
+            std::string(snap[0].text) == "fresh",
+        "snapshot after clear following wrap");
+
+  // Pure ANSI stripping and ESP_LOG_VERSION=1 header parsing.
+  char clean[64];
+  check(strip_ansi("\x1b[0;31mE (42) tag: hi\x1b[0m", 25, clean,
+                   sizeof(clean)) == 14 &&
+            std::string(clean) == "E (42) tag: hi",
+        "strip_ansi removes SGR sequences");
+  check(strip_ansi("plain", 5, clean, 4) == 3 && std::string(clean) == "pla",
+        "strip_ansi respects output capacity");
+  uint8_t lvl = 3;
+  uint32_t ts = 0;
+  const char *headers[] = {"E (1234) tag: msg", "W (5) tag: msg",
+                           "I (0) tag: msg", "D (99) tag: msg",
+                           "V (7) tag: msg"};
+  const uint8_t levels[] = {1, 2, 3, 4, 5};
+  const uint32_t stamps[] = {1234, 5, 0, 99, 7};
+  for (size_t i = 0; i < 5; ++i) {
+    lvl = 0;
+    ts = 0;
+    const size_t len = std::strlen(headers[i]);
+    const size_t consumed = parse_log_header(headers[i], len, lvl, ts);
+    check(consumed > 0 && lvl == levels[i] && ts == stamps[i] &&
+              std::string(headers[i] + consumed) == "tag: msg",
+          "parse_log_header strips standard prefix");
+  }
+  lvl = 3;
+  ts = 88;
+  check(parse_log_header("I am a plain line", 17, lvl, ts) == 0 && lvl == 3 &&
+            ts == 88,
+        "parse_log_header keeps non-header line (P2-1)");
+  check(parse_log_header("E = 5", 5, lvl, ts) == 0 && lvl == 3 && ts == 88,
+        "parse_log_header rejects missing timestamp");
+  check(parse_log_header("E (12x) tag", 11, lvl, ts) == 0 && lvl == 3,
+        "parse_log_header rejects non-digit timestamp");
+  check(parse_log_header("E () tag", 8, lvl, ts) == 0 && lvl == 3,
+        "parse_log_header rejects empty timestamp");
+  check(parse_log_header("W (999)", 7, lvl, ts) == 7 && lvl == 2 && ts == 999,
+        "parse_log_header accepts header without trailing space");
+  check(parse_log_header("E (999999999999999999999999999999) x", 36, lvl,
+                         ts) == 35 &&
+            lvl == 1 && ts == 0xffffffffu,
+        "parse_log_header saturates huge timestamp");
 
   std::cout << "log_tests OK\n";
   return 0;
