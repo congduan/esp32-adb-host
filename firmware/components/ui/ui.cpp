@@ -2,8 +2,11 @@
 #include "adb_actions.h"
 #include "adb_wifi.h"
 #include "sync_protocol.h"
+#include "app_log.h"
 #include "app_settings.h"
 #include "app_state.h"
+#include "esp_log.h"
+#include "esp_log_level.h"
 #include "pairing_manager.h"
 #include "qrcodegen.h"
 #include "storage.h"
@@ -84,6 +87,20 @@ static_assert(kSettingsContY + kSettingsContH <= kBackY - kGapMd,
               "settings container clears back button");
 static_assert(kNameCols * kNameKeyW + (kNameCols - 1) * kGapXs == 374,
               "name pad grid width");
+// Logs screen: 8 fixed mono label rows (no per-line widgets), plus a fixed
+// bottom row of two buttons (106x52 each, total span 220 px inside the
+// ~239.5 px chord at y=448; see docs/m5a-notes.md).
+static constexpr int kLogRowH = 28;
+static constexpr int kLogRowSlots = 8;
+static constexpr int kLogsListY = 100;
+static constexpr int kLogsListH = kLogRowSlots * kLogRowH;  // 224, y=100..324
+static constexpr int kLogsCountY = 336;
+static constexpr int kLogsBtnW = 106;
+static_assert(kLogsBtnW >= kTouchMin, "logs button touch target");
+static_assert(kLogsListY + kLogsListH <= kBackY - kGapMd,
+              "logs list clears bottom button row");
+static_assert(kLogsCountY + 20 <= kBackY - kGapMd,
+              "logs count clears bottom button row");
 
 static constexpr uint32_t COL_PRIMARY = 0x4c8dff;
 static constexpr uint32_t COL_SUCCESS = 0x34c759;
@@ -121,6 +138,7 @@ enum class Screen {
   Files,
   PushList,
   AuthPrompt,
+  Logs,
 };
 static Screen current_screen = Screen::List;
 static int current_id = -1;
@@ -154,7 +172,8 @@ enum class ConfirmAction {
   ForceStop,
   SettingDelete,
   ApApplySsid,
-  ApApplyPassword
+  ApApplyPassword,
+  LogsClear
 };
 static lv_obj_t *confirm_overlay = nullptr;
 static ConfirmAction confirm_action = ConfirmAction::None;
@@ -322,6 +341,15 @@ static lv_obj_t *push_rows[kPushRowSlots] = {};
 static lv_obj_t *push_row_lbls[kPushRowSlots] = {};
 static int push_row_idx[kPushRowSlots] = {};
 static std::vector<StorageFile> push_items;
+
+// Logs screen (virtualized: 8 recycled label rows, no per-line widgets).
+static lv_obj_t *logs_list = nullptr;
+static lv_obj_t *logs_spacer = nullptr;
+static lv_obj_t *logs_empty = nullptr;
+static lv_obj_t *logs_count = nullptr;
+static lv_obj_t *logs_row_lbls[kLogRowSlots] = {};
+static uint64_t logs_shown_gen = ~0ULL;
+static bool logs_scroll_pending = true;
 
 static bool color_done(esp_lcd_panel_io_handle_t,
                        esp_lcd_panel_io_event_data_t *, void *) {
@@ -601,6 +629,11 @@ static void reset_screen_refs() {
     app_set_row_lbls[i] = nullptr;
   app_set_status_text.clear();
   app_set_status_color = COL_MUTED;
+  logs_list = logs_spacer = logs_empty = logs_count = nullptr;
+  for (int i = 0; i < kLogRowSlots; ++i)
+    logs_row_lbls[i] = nullptr;
+  logs_shown_gen = ~0ULL;
+  logs_scroll_pending = true;
 }
 
 // ---------- List screen ----------
@@ -620,6 +653,8 @@ static void update_app_settings_ui();
 static void show_files(int id, bool show_latest = false);
 static void show_push_list(int id);
 static void show_auth_prompt(int id);
+static void show_logs();
+static void update_logs_screen();
 static void update_auth_prompt_screen();
 static void update_actions_screen();
 static void update_device_info_screen();
@@ -959,6 +994,7 @@ static void confirm_yes_cb(lv_event_t *) {
         (act == ConfirmAction::ApApplyPassword) ? ap_pass : old_pass;
     // Apply to WiFi first so a failed reconfiguration never touches NVS.
     if (!wifi_apply_ap_config(new_ssid, new_pass)) {
+      ESP_LOGW("ui", "AP apply failed, config unchanged");
       set_app_settings_status("热点应用失败，配置未变更", COL_ERR);
       return;
     }
@@ -967,6 +1003,8 @@ static void confirm_yes_cb(lv_event_t *) {
                      : app_settings.set_ap_password(new_pass);
     if (!saved) {
       bool rolled_back = wifi_apply_ap_config(old_ssid, old_pass);
+      ESP_LOGE("ui", "AP config NVS save failed (rolled_back=%d)",
+               rolled_back ? 1 : 0);
       set_app_settings_status(rolled_back
                                   ? "保存失败（NVS 写入错误），已回滚热点"
                                   : "保存失败（NVS 写入错误），热点回滚失败",
@@ -975,6 +1013,13 @@ static void confirm_yes_cb(lv_event_t *) {
     }
     set_app_settings_status("热点配置已保存并生效", COL_SUCCESS);
     update_app_settings_ui();
+  } else if (act == ConfirmAction::LogsClear) {
+    if (current_screen != Screen::Logs)
+      return;
+    app_log_clear();
+    logs_shown_gen = ~0ULL;
+    logs_scroll_pending = true;
+    update_logs_screen();
   }
 }
 static void open_confirm(ConfirmAction act, const std::string &msg) {
@@ -2371,6 +2416,7 @@ static lv_obj_t *make_row_button(lv_obj_t *parent, const char *text,
   return b;
 }
 static void app_settings_back_clicked(lv_event_t *) { show_list(); }
+static void logs_clicked(lv_event_t *) { show_logs(); }
 static void ap_ssid_edit_clicked(lv_event_t *) {
   open_name_pad(NamePadMode::ApSsid, app_settings.ap_ssid());
 }
@@ -2386,6 +2432,7 @@ static void quick_cmd_edit_clicked(lv_event_t *e) {
 }
 static void quick_cmd_reset_clicked(lv_event_t *) {
   if (!app_settings.reset_quick_commands()) {
+    ESP_LOGE("ui", "quick command reset failed (NVS write error)");
     set_app_settings_status("恢复默认失败（NVS 写入错误）", COL_ERR);
     return;
   }
@@ -2424,6 +2471,7 @@ static void show_app_settings() {
                     &app_set_row_lbls[i]);
   }
   make_row_button(cont, "恢复默认", quick_cmd_reset_clicked, nullptr, nullptr);
+  make_row_button(cont, "系统日志", logs_clicked, nullptr, nullptr);
   make_back_button(s, app_settings_back_clicked);
   update_app_settings_ui();
   replace(s);
@@ -2467,6 +2515,7 @@ static void update_files_screen() {
       files_cancelling = false;
       if (fv.failed) {
         std::string e = fv.error.empty() ? "传输失败" : fv.error;
+        ESP_LOGW("ui", "file transfer failed: %s", e.c_str());
         if (fv.cancelled)
           set_files_status(e == "已取消" ? e : ("已取消: " + e), COL_WARN);
         else
@@ -2532,12 +2581,14 @@ static void update_files_screen() {
 }
 static void files_pull_clicked(lv_event_t *) {
   if (!storage_mounted()) {
+    ESP_LOGW("ui", "pull refused: TF card not mounted");
     set_files_status("未检测到 TF 卡，无法拉取", COL_ERR);
     return;
   }
   auto devices = manager->snapshot();
   const Device *d = find_device(devices, current_id);
   if (!d || d->state != DeviceState::connected) {
+    ESP_LOGW("ui", "pull refused: device not connected");
     set_files_status("设备未连接", COL_ERR);
     return;
   }
@@ -2547,12 +2598,14 @@ static void files_pull_clicked(lv_event_t *) {
 }
 static void files_push_clicked(lv_event_t *) {
   if (!storage_mounted()) {
+    ESP_LOGW("ui", "push refused: TF card not mounted");
     set_files_status("未检测到 TF 卡，无法推送", COL_ERR);
     return;
   }
   auto devices = manager->snapshot();
   const Device *d = find_device(devices, current_id);
   if (!d || d->state != DeviceState::connected) {
+    ESP_LOGW("ui", "push refused: device not connected");
     set_files_status("设备未连接", COL_ERR);
     return;
   }
@@ -3059,6 +3112,140 @@ static void show_pair() {
   update_pair_screen();
 }
 
+// ---------- Logs screen (virtualized, 8 recycled label rows) ----------
+static void logs_recycle_rows();
+static void logs_clear_clicked(lv_event_t *) {
+  open_confirm(ConfirmAction::LogsClear, "清空全部设备日志？");
+}
+static void logs_back_clicked(lv_event_t *) { show_app_settings(); }
+static void logs_scroll_cb(lv_event_t *) { logs_recycle_rows(); }
+static void show_logs() {
+  close_overlays();
+  current_screen = Screen::Logs;
+  current_id = -1;
+  reset_screen_refs();
+  logs_shown_gen = ~0ULL;
+  logs_scroll_pending = true;
+  auto *s = make_screen();
+  make_header(s, "日志");
+  logs_count = make_label(s, "缓冲 0/64 条", FONT_SMALL, COL_MUTED, kPanelW,
+                          kLogsCountY);
+  logs_list = lv_obj_create(s);
+  lv_obj_set_size(logs_list, kPanelW, kLogsListH);
+  lv_obj_align(logs_list, LV_ALIGN_TOP_MID, 0, kLogsListY);
+  style_plain_box(logs_list);
+  lv_obj_set_scroll_dir(logs_list, LV_DIR_VER);
+  lv_obj_add_flag(logs_list, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(logs_list, logs_scroll_cb, LV_EVENT_SCROLL, nullptr);
+  logs_spacer = lv_obj_create(logs_list);
+  lv_obj_set_size(logs_spacer, 1, 0);
+  style_plain_box(logs_spacer);
+  lv_obj_remove_flag(logs_spacer, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(logs_spacer, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_pos(logs_spacer, 0, 0);
+  logs_empty = make_flex_label(logs_list, "(暂无日志)", FONT_SMALL, COL_MUTED,
+                               kPanelW - 8);
+  lv_obj_align(logs_empty, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_add_flag(logs_empty, LV_OBJ_FLAG_HIDDEN);
+  for (int i = 0; i < kLogRowSlots; ++i) {
+    auto *l = lv_label_create(logs_list);
+    lv_label_set_text(l, "");
+    lv_obj_set_style_text_font(l, FONT_MONO, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(COL_TEXT_SOFT), 0);
+    lv_obj_set_width(l, kPanelW);
+    lv_obj_set_height(l, kLogRowH);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_pos(l, 0, i * kLogRowH);
+    lv_obj_add_flag(l, LV_OBJ_FLAG_HIDDEN);
+    logs_row_lbls[i] = l;
+  }
+  auto *clear_btn = make_button(s, "清空", kLogsBtnW, kBackH,
+                                logs_clear_clicked, nullptr, FONT_SMALL);
+  lv_obj_align(clear_btn, LV_ALIGN_TOP_MID, -(kLogsBtnW + kGapMd) / 2, kBackY);
+  auto *back_btn = make_button(s, "返回", kLogsBtnW, kBackH, logs_back_clicked,
+                               nullptr, FONT_BODY);
+  lv_obj_align(back_btn, LV_ALIGN_TOP_MID, (kLogsBtnW + kGapMd) / 2, kBackY);
+  replace(s);
+  update_logs_screen();
+}
+static void logs_recycle_rows() {
+  if (!logs_list)
+    return;
+  int total = int(app_log_count());
+  int scroll_y = lv_obj_get_scroll_y(logs_list);
+  if (scroll_y < 0)
+    scroll_y = 0;
+  int first = total > 0 ? scroll_y / kLogRowH : 0;
+  if (first > 0 && first > total - 1)
+    first = total - 1;
+  if (first < 0)
+    first = 0;
+  for (int slot = 0; slot < kLogRowSlots; ++slot) {
+    auto *l = logs_row_lbls[slot];
+    if (!l)
+      continue;
+    int idx = first + slot;
+    if (idx < total) {
+      adb::LogLine line{};
+      if (app_log_get(size_t(idx), line)) {
+        char row[adb::kLogLineMax + 24];
+        std::snprintf(row, sizeof(row), "[%3u.%03u] %s",
+                      static_cast<unsigned>(line.timestamp_ms / 1000),
+                      static_cast<unsigned>(line.timestamp_ms % 1000),
+                      line.text);
+        lv_label_set_text(l, row);
+        uint32_t col = COL_TEXT_SOFT;
+        if (line.level == ESP_LOG_ERROR)
+          col = COL_ERR;
+        else if (line.level == ESP_LOG_WARN)
+          col = COL_WARN;
+        else if (line.level != ESP_LOG_INFO)
+          col = COL_MUTED;
+        lv_obj_set_style_text_color(l, lv_color_hex(col), 0);
+        lv_obj_set_pos(l, 0, idx * kLogRowH);
+        lv_obj_remove_flag(l, LV_OBJ_FLAG_HIDDEN);
+        continue;
+      }
+    }
+    lv_obj_add_flag(l, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+static void update_logs_screen() {
+  if (current_screen != Screen::Logs)
+    return;
+  uint64_t gen = app_log_generation();
+  if (gen == logs_shown_gen)
+    return;
+  logs_shown_gen = gen;
+  size_t total = app_log_count();
+  if (logs_spacer)
+    lv_obj_set_height(logs_spacer, int(total) * kLogRowH);
+  if (logs_count) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "缓冲 %u/%u 条",
+                  static_cast<unsigned>(total),
+                  static_cast<unsigned>(adb::kLogCapacity));
+    lv_label_set_text(logs_count, buf);
+  }
+  if (logs_empty) {
+    if (total == 0) {
+      lv_label_set_text(logs_empty, "(暂无日志)");
+      lv_obj_remove_flag(logs_empty, LV_OBJ_FLAG_HIDDEN);
+    } else {
+      lv_obj_add_flag(logs_empty, LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+  if (logs_list) {
+    lv_obj_update_layout(logs_list);
+    if (logs_scroll_pending) {
+      lv_obj_scroll_to_y(logs_list, int(total) * kLogRowH, LV_ANIM_OFF);
+      logs_scroll_pending = false;
+    }
+    logs_recycle_rows();
+  }
+}
+
 // ---------- UI task ----------
 static void task(void *) {
   lv_init();
@@ -3115,6 +3302,8 @@ static void task(void *) {
           show_list();
       } else if (current_screen == Screen::AuthPrompt) {
         update_auth_prompt_screen();
+      } else if (current_screen == Screen::Logs) {
+        update_logs_screen();
       }
     }
     lv_timer_handler();
