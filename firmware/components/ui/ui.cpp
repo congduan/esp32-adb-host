@@ -344,7 +344,7 @@ static lv_obj_t *push_row_lbls[kPushRowSlots] = {};
 static int push_row_idx[kPushRowSlots] = {};
 static std::vector<StorageFile> push_items;
 
-// Logs screen (virtualized: 8 recycled label rows, no per-line widgets).
+// Logs screen (virtualized: 9 recycled label rows, no per-line widgets).
 static lv_obj_t *logs_list = nullptr;
 static lv_obj_t *logs_spacer = nullptr;
 static lv_obj_t *logs_empty = nullptr;
@@ -3185,6 +3185,10 @@ static void show_logs() {
 static void logs_recycle_rows() {
   if (!logs_list)
     return;
+  // Read generation before count: the writer stores count (relaxed) then
+  // generation (release), so acquire-loading generation first guarantees the
+  // following count read is at least as new as the generation we cache.
+  uint64_t gen = app_log_generation();
   int total = int(app_log_count());
   int scroll_y = lv_obj_get_scroll_y(logs_list);
   if (scroll_y < 0)
@@ -3194,11 +3198,11 @@ static void logs_recycle_rows() {
     first = total - 1;
   if (first < 0)
     first = 0;
-  uint64_t gen = app_log_generation();
   if (first == logs_bound_first && gen == logs_bound_gen)
     return;  // throttle: same rows and same buffer generation, nothing to rebind
   logs_bound_first = first;
   logs_bound_gen = gen;
+  bool incomplete = false;
   for (int slot = 0; slot < kLogRowSlots; ++slot) {
     auto *l = logs_row_lbls[slot];
     if (!l)
@@ -3225,9 +3229,12 @@ static void logs_recycle_rows() {
         lv_obj_remove_flag(l, LV_OBJ_FLAG_HIDDEN);
         continue;
       }
+      incomplete = true;  // buffer lock timeout: retry on the next tick
     }
     lv_obj_add_flag(l, LV_OBJ_FLAG_HIDDEN);
   }
+  if (incomplete)
+    logs_bound_gen = ~0ULL;  // force a rebind next tick instead of caching a gap
 }
 static void update_logs_screen() {
   if (current_screen != Screen::Logs)

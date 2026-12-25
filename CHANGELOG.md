@@ -30,6 +30,15 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- M5a second-review fixes: log line trimming now runs on the raw slice before
+  the 127 B truncation, so padded lines are no longer short-truncated, turned
+  into a bare ellipsis, or split mid-codepoint; `valid_utf8_seq()` no longer
+  reads `s[pos + 1]` for a trailing single-byte character; the Logs row
+  recycler acquires the buffer generation before the line count (matching the
+  writer's publish order) and does not cache a generation when a row read
+  times out; the unterminated-fragment header probe strips ANSI sequences
+  first; host tests cover these boundaries (software/host tests/build passed,
+  hardware validation pending; see `docs/m5a-notes.md`).
 - M5a review fixes: atomic publication of the global `vprintf` hook with safe
   rollback and ISR/scheduler guard; zero heap allocation and strict RFC 3629
   UTF-8 validation on the log path, with pure ANSI/header parsers covered by

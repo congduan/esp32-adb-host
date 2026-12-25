@@ -264,6 +264,67 @@ int main() {
             lvl == 1 && ts == 0xffffffffu,
         "parse_log_header saturates huge timestamp");
 
+  // Trim-before-truncate equivalence (review P1-1): whitespace padding must not
+  // be measured against the 127 B visible budget.
+  LogBuffer trim;
+  trim.push(1, 1, "   \t   ");
+  check(trim.at(0, line) && std::string(line.text).empty(),
+        "whitespace-only line stored empty");
+  std::string ws_only(200, ' ');
+  trim.push(1, 2, ws_only);
+  check(trim.at(0, line) && std::string(line.text).empty(),
+        "long whitespace-only line stored empty, not ellipsis");
+  trim.push(1, 3, std::string(120, ' ') + "hello world");
+  check(trim.at(0, line) && std::string(line.text) == "hello world",
+        "leading padding does not trigger truncation");
+  trim.push(1, 4, std::string(120, 'A') + std::string(10, ' '));
+  check(trim.at(0, line) && std::string(line.text) == std::string(120, 'A'),
+        "trailing padding trimmed before length check");
+  trim.push(1, 5, std::string(3, ' ') + std::string(122, 'A') + "\xe4\xb8\xad");
+  check(trim.at(0, line) &&
+            std::string(line.text) == std::string(122, 'A') + "\xe4\xb8\xad",
+        "leading padding + multibyte char at 127 B boundary kept intact");
+  trim.push(1, 6, std::string(127, 'B'));
+  check(trim.at(0, line) && std::string(line.text) == std::string(127, 'B'),
+        "exactly 127 visible bytes not ellipsized");
+  trim.push(1, 7, std::string(128, 'B'));
+  check(trim.at(0, line) &&
+            std::string(line.text) == std::string(124, 'B') + "\xe2\x80\xa6",
+        "128 bytes truncated at 124 B with ellipsis");
+  trim.push(1, 8, std::string(126, 'C') + "\xc3\xa9");
+  check(trim.at(0, line) &&
+            std::string(line.text) == std::string(124, 'C') + "\xe2\x80\xa6",
+        "2-byte UTF-8 at truncation boundary dropped whole");
+  trim.push(1, 9, std::string(122, 'D') + "\xc3\xa9");
+  check(trim.at(0, line) &&
+            std::string(line.text) == std::string(122, 'D') + "\xc3\xa9",
+        "2-byte UTF-8 fully inside 124 B kept");
+  trim.push(1, 10, "\xe4\xb8");
+  check(trim.at(0, line) && std::string(line.text) == "??",
+        "dangling multibyte bytes become '?'");
+  // ASCII at the very end of the slice must not read past the buffer.
+  {
+    char raw[128];
+    std::memset(raw, 'E', sizeof(raw));
+    raw[126] = 'Z';
+    trim.push(1, 11, raw, 127);
+    check(trim.at(0, line) &&
+              std::string(line.text) == std::string(126, 'E') + "Z",
+          "127-byte ASCII line ending at slice edge read safely");
+  }
+
+  // Additional parser/strip edge cases (review P2-3).
+  check(parse_log_header("W (12", 6, lvl, ts) == 0 && lvl == 1,
+        "parse_log_header rejects missing closing paren");
+  check(strip_ansi("abc", 3, clean, 0) == 0,
+        "strip_ansi with zero capacity writes nothing");
+  clean[0] = 'X';
+  check(strip_ansi("abc", 3, clean, 1) == 0 && clean[0] == '\0',
+        "strip_ansi with single-byte capacity");
+  check(strip_ansi("\x1b[0;31", 6, clean, sizeof(clean)) == 0 &&
+            clean[0] == '\0',
+        "strip_ansi drops unterminated CSI sequence");
+
   std::cout << "log_tests OK\n";
   return 0;
 }

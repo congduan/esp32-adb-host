@@ -37,9 +37,11 @@ size_t utf8_lead_len(unsigned char c) {
 bool valid_utf8_seq(const char *s, size_t pos, size_t len, size_t total) {
   if (pos + len > total)
     return false;
+  if (len == 1)
+    return true;  // single ASCII byte, no look-ahead past the slice
   unsigned char lead = static_cast<unsigned char>(s[pos]);
   unsigned char second = static_cast<unsigned char>(s[pos + 1]);
-  if (len >= 2) {
+  {
     bool bad_second = false;
     if (lead == 0xE0)
       bad_second = second < 0xA0;
@@ -169,12 +171,23 @@ void LogBuffer::push(uint8_t level, uint32_t timestamp_ms, const char *raw,
   line.level = level;
   line.timestamp_ms = timestamp_ms;
 
-  // Keep only the first kVisibleMax sanitized bytes; any further non-NUL byte
-  // means the line must be ellipsized. This is equivalent to sanitizing the
-  // whole string first because truncation happens at <= kVisibleMax - 3 bytes.
+  // Trim leading/trailing whitespace, control characters and NULs on the input
+  // slice first, so truncation below measures the *trimmed* line length. This
+  // matches the previous "sanitize whole string, then trim, then truncate"
+  // behavior without any heap allocation.
+  auto is_trim = [](unsigned char c) {
+    return c == 0 || c <= 0x20 || c == 0x7F;
+  };
+  size_t begin = 0;
+  size_t end = len;
+  while (begin < end && is_trim(static_cast<unsigned char>(raw[begin])))
+    ++begin;
+  while (end > begin && is_trim(static_cast<unsigned char>(raw[end - 1])))
+    --end;
+
   size_t n = 0;
   bool overflow = false;
-  for (size_t i = 0; i < len; ++i) {
+  for (size_t i = begin; i < end; ++i) {
     unsigned char c = static_cast<unsigned char>(raw[i]);
     if (c == 0)
       continue;  // NUL is dropped
@@ -185,16 +198,6 @@ void LogBuffer::push(uint8_t level, uint32_t timestamp_ms, const char *raw,
       break;
     }
   }
-  size_t first = 0;
-  size_t last = n;
-  while (first < last && line.text[first] == ' ')
-    ++first;
-  if (!overflow)
-    while (last > first && line.text[last - 1] == ' ')
-      --last;
-  if (first > 0)
-    std::memmove(line.text, line.text + first, last - first);
-  n = last - first;
   line.text[n] = '\0';
 
   sanitize_utf8_inplace(line.text, n);
