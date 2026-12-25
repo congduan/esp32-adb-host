@@ -83,11 +83,17 @@ int log_vprintf_hook(const char *fmt, va_list args) {
   if (g_partial_len > 0) {
     uint8_t lvl = 0;
     uint32_t ts = 0;
-    // Strip any leading ANSI CSI sequences (CONFIG_LOG_COLORS) before probing
-    // for a standard log header, matching push_line()'s handling.
-    char head[64];
-    size_t head_len = adb::strip_ansi(buf, len, head, sizeof(head));
-    if (adb::parse_log_header(head, head_len, lvl, ts) > 0) {
+    // Skip any leading ANSI CSI sequences (CONFIG_LOG_COLORS) in place before
+    // probing for a standard log header, matching push_line()'s handling. Done
+    // with a cursor so the vprintf hook stack stays small (no scratch copy).
+    size_t off = 0;
+    while (off + 1 < len && buf[off] == '\x1b' && buf[off + 1] == '[') {
+      size_t j = off + 2;
+      while (j < len && !(buf[j] >= '@' && buf[j] <= '~'))
+        ++j;
+      off = (j < len) ? j + 1 : len;
+    }
+    if (off < len && adb::parse_log_header(buf + off, len - off, lvl, ts) > 0) {
       g_partial[g_partial_len] = '\0';
       push_line(g_partial, g_partial_len);
       g_partial_len = 0;

@@ -291,14 +291,19 @@ int main() {
   check(trim.at(0, line) &&
             std::string(line.text) == std::string(124, 'B') + "\xe2\x80\xa6",
         "128 bytes truncated at 124 B with ellipsis");
-  trim.push(1, 8, std::string(126, 'C') + "\xc3\xa9");
+  // 123 'C' + 2-byte UTF-8 at bytes 123..124 + tail: truncation at 124 B must
+  // drop the straddling character whole instead of splitting it.
+  trim.push(1, 8, std::string(123, 'C') + "\xc3\xa9" + "tail");
   check(trim.at(0, line) &&
-            std::string(line.text) == std::string(124, 'C') + "\xe2\x80\xa6",
-        "2-byte UTF-8 at truncation boundary dropped whole");
-  trim.push(1, 9, std::string(122, 'D') + "\xc3\xa9");
+            std::string(line.text) == std::string(123, 'C') + "\xe2\x80\xa6",
+        "2-byte UTF-8 straddling the 124 B boundary dropped whole");
+  // 122 'D' + 2-byte UTF-8 at bytes 122..123 + tail: the character ends exactly
+  // at the 124 B budget, so it is kept and the tail is elided.
+  trim.push(1, 9, std::string(122, 'D') + "\xc3\xa9" + "tail");
   check(trim.at(0, line) &&
-            std::string(line.text) == std::string(122, 'D') + "\xc3\xa9",
-        "2-byte UTF-8 fully inside 124 B kept");
+            std::string(line.text) ==
+                std::string(122, 'D') + "\xc3\xa9" + "\xe2\x80\xa6",
+        "2-byte UTF-8 ending at the 124 B boundary kept whole");
   trim.push(1, 10, "\xe4\xb8");
   check(trim.at(0, line) && std::string(line.text) == "??",
         "dangling multibyte bytes become '?'");

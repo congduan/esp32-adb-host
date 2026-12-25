@@ -3240,8 +3240,14 @@ static void update_logs_screen() {
   if (current_screen != Screen::Logs)
     return;
   uint64_t gen = app_log_generation();
-  if (gen == logs_shown_gen)
+  if (gen == logs_shown_gen) {
+    // A timed-out row read in logs_recycle_rows() marks logs_bound_gen invalid;
+    // retry the (cheap) row rebind next tick even though the generation is
+    // unchanged, so a gap is not cached until the next log line arrives.
+    if (logs_bound_gen == ~0ULL && logs_list)
+      logs_recycle_rows();
     return;
+  }
   logs_shown_gen = gen;
   size_t total = app_log_count();
   if (logs_spacer)
