@@ -6,6 +6,18 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- M4f application settings page: runtime-editable SoftAP SSID/password and five
+  Shell quick commands persisted in a dedicated `appcfg` NVS namespace with
+  printable-ASCII validation in `adb_core` and a seventh host test suite. The
+  SoftAP can be reconfigured at runtime via `esp_wifi_set_config()` without
+  stopping WiFi or disturbing mDNS, with NVS rollback on failure. Settings are
+  reachable from the device list and reuse the M4e design tokens and the
+  existing character keypad; Shell presets now resolve by index from persisted
+  commands (software/firmware build passed, hardware validation pending; see
+  `docs/m4f-notes.md`).
+
 ### Fixed
 
 - M4e review fixes: the Shell status line now uses `COL_WARN` for non-zero exit
