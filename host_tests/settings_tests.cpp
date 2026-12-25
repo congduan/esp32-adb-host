@@ -21,6 +21,14 @@ int main() {
         "five default commands");
   check(kDefaultQuickCommands[0] == std::string("getprop ro.product.model"),
         "first default command");
+  check(kDefaultQuickCommands[1] ==
+            std::string("getprop ro.build.version.release"),
+        "second default command");
+  check(kDefaultQuickCommands[2] == std::string("pm list packages"),
+        "third default command");
+  check(kDefaultQuickCommands[3] ==
+            std::string("settings get secure authentication_state"),
+        "fourth default command");
   check(kDefaultQuickCommands[4] == std::string("id"), "last default command");
   for (size_t i = 0; i < kQuickCommandSlots; ++i)
     check(is_valid_quick_command(kDefaultQuickCommands[i]),
@@ -39,6 +47,8 @@ int main() {
   check(is_valid_ap_ssid("~"), "highest printable ASCII SSID");
   check(!is_valid_ap_ssid("ab\n"), "SSID with newline");
   check(!is_valid_ap_ssid("ab\t"), "SSID with tab");
+  check(!is_valid_ap_ssid(std::string("ab") + '\x1f'),
+        "SSID with 0x1F control char");
   check(!is_valid_ap_ssid(std::string("ab") + '\x7f'), "SSID with DEL");
   check(!is_valid_ap_ssid(std::string("ab") + '\0'), "SSID with NUL");
   check(!is_valid_ap_ssid("caf\xc3\xa9"), "SSID with non-ASCII e-acute");
@@ -53,6 +63,14 @@ int main() {
   check(!is_valid_ap_password(std::string(8, ' ')), "all-space password");
   check(is_valid_ap_password("pass word"), "password with internal space");
   check(!is_valid_ap_password("pass\nword"), "password with newline");
+  check(!is_valid_ap_password("pass\tword"), "password with tab");
+  check(!is_valid_ap_password(std::string("pass") + '\0' + "word"),
+        "password with NUL");
+  check(!is_valid_ap_password("pass" "\x7f" "word"), "password with DEL");
+  check(!is_valid_ap_password("\x1f" "1234567"),
+        "password with 0x1F control char");
+  check(is_valid_ap_password(" 12345678"), "password allows leading space");
+  check(is_valid_ap_password("12345678 "), "password allows trailing space");
   check(!is_valid_ap_password("pass\xc3\xa9word"), "password with e-acute");
   check(!is_valid_ap_password("\xe5\xaf\x86\xe7\xa0\x81\x31\x32\x33\x34"),
         "password with Chinese");
@@ -89,13 +107,36 @@ int main() {
       "-la", "getprop ro.product.model", "settings get secure x"};
   std::string mixed_enc = format_quick_commands(mixed);
   check(std::count(mixed_enc.begin(), mixed_enc.end(), '\n') == 4,
-        "format caps at five slots");
+        "format trims, deduplicates and caps at five slots");
   auto mixed_dec = parse_quick_commands(mixed_enc);
-  check(mixed_dec.size() == 4, "parse deduplicates repeated commands");
-  check(mixed_dec[0] == "id", "format skips invalid and preserves valid");
+  check(mixed_dec.size() == 5, "parse(format(v)) keeps all distinct commands");
+  check(mixed_dec[0] == "id", "format trims and skips invalid entries");
   check(mixed_dec[1] == "-la", "format allows leading dash");
   check(mixed_dec[2] == "pm list packages", "format third valid command");
   check(mixed_dec[3] == "getprop ro.product.model", "format fourth command");
+  check(mixed_dec[4] == "settings get secure x",
+        "fifth distinct command is not lost to duplication");
+  check(format_quick_commands(mixed_dec) == mixed_enc,
+        "format(parse(format(v))) is idempotent");
+
+  std::vector<std::string> six = {"a", "b", "a", "c", "d", "e"};
+  std::string six_enc = format_quick_commands(six);
+  check(six_enc == "a\nb\nc\nd\ne", "dedup happens before five-slot cap");
+  check(parse_quick_commands(six_enc) ==
+            std::vector<std::string>({"a", "b", "c", "d", "e"}),
+        "parse(format(v)) equals canonical format");
+  check(format_quick_commands(parse_quick_commands(six_enc)) == six_enc,
+        "format(parse(s)) is idempotent");
+  check(format_quick_commands({"  id  ", "id", "-la", "  -la "}) ==
+            "id\n-la",
+        "format trims and deduplicates whitespace variants");
+  check(format_quick_commands({}).empty(), "format empty vector");
+  check(!is_duplicate_quick_command(defaults, 0, "  " + defaults[0] + "  "),
+        "same slot trim is not a duplicate");
+  check(is_duplicate_quick_command(defaults, 4, "  " + defaults[0] + "  "),
+        "duplicate of another slot detected");
+  check(!is_duplicate_quick_command(defaults, 4, "new command"),
+        "unique command accepted");
 
   std::string raw =
       "\n  \nid\r\n\n" + std::string(65, 'q') + "\nid\n-l\n\t\n" +
@@ -107,6 +148,8 @@ int main() {
   check(parsed[2] == "getprop ro.build.version.release", "parse third");
   check(parsed[3] == "pm list packages", "parse fourth");
   check(parse_quick_commands(raw, 2).size() == 2, "parse max_count");
+  check(parse_quick_commands(raw, 0).empty(), "parse max_count zero");
+  check(parse_quick_commands("").empty(), "parse empty string");
 
   std::vector<std::string> worst;
   for (size_t i = 0; i < kQuickCommandSlots; ++i)

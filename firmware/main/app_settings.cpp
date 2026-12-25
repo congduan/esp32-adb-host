@@ -1,7 +1,9 @@
 #include "app_settings.h"
+#include "adb_actions.h"
 #include <algorithm>
 
 #include "esp_log.h"
+#include "sdkconfig.h"
 #include "nvs.h"
 
 namespace {
@@ -25,6 +27,24 @@ bool read_str(nvs_handle_t h, const char *key, std::string &out) {
   out = std::move(buf);
   return true;
 }
+
+std::string default_ap_ssid() {
+#ifdef CONFIG_ADB_AP_SSID
+  if (adb::is_valid_ap_ssid(CONFIG_ADB_AP_SSID))
+    return CONFIG_ADB_AP_SSID;
+  ESP_LOGW(TAG, "invalid CONFIG_ADB_AP_SSID; using built-in default");
+#endif
+  return adb::kDefaultApSsid;
+}
+
+std::string default_ap_password() {
+#ifdef CONFIG_ADB_AP_PASSWORD
+  if (adb::is_valid_ap_password(CONFIG_ADB_AP_PASSWORD))
+    return CONFIG_ADB_AP_PASSWORD;
+  ESP_LOGW(TAG, "invalid CONFIG_ADB_AP_PASSWORD; using built-in default");
+#endif
+  return adb::kDefaultApPassword;
+}
 }  // namespace
 
 AppSettings app_settings;
@@ -38,8 +58,8 @@ std::vector<std::string> AppSettings::default_commands() {
 
 void AppSettings::load() {
   std::lock_guard<std::mutex> g(lock);
-  ssid_ = adb::kDefaultApSsid;
-  password_ = adb::kDefaultApPassword;
+  ssid_ = default_ap_ssid();
+  password_ = default_ap_password();
   commands_ = default_commands();
   nvs_handle_t h = 0;
   esp_err_t rc = nvs_open(NS, NVS_READONLY, &h);
@@ -128,11 +148,14 @@ bool AppSettings::set_ap_password(const std::string &password) {
 bool AppSettings::set_quick_command(size_t index,
                                     const std::string &command) {
   if (index >= adb::kQuickCommandSlots ||
-      (!command.empty() && !adb::is_valid_quick_command(command)))
+      !adb::is_valid_quick_command(command))
     return false;
   std::lock_guard<std::mutex> g(lock);
+  std::string clean = adb::trim(command);
+  if (adb::is_duplicate_quick_command(commands_, index, clean))
+    return false;
   std::vector<std::string> next = commands_;
-  next[index] = command;
+  next[index] = clean;
   std::string encoded = adb::format_quick_commands(next);
   if (!write_str(K_CMDS, encoded))
     return false;

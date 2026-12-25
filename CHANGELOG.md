@@ -20,6 +20,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- M4f review fixes: `wifi_start()` revalidates the `CONFIG_ADB_AP_SSID` fallback and both `fill_ap_config()`/`wifi_apply_ap_config()` clamp copies against `wifi_ap_config_t` field sizes with compile-time `static_assert`s; quick-command formatting is canonical (trim, validate, deduplicate, then cap) and `set_quick_command()` rejects empty and cross-slot duplicate commands with distinct UI error messages, eliminating silent slot clearing; the settings row "修改" button now has an action-button outline and the row is non-scrollable; first-boot AP defaults honor valid `CONFIG_ADB_AP_*` before the built-in defaults; AP reconfiguration applies to WiFi before writing NVS and rolls back the running AP if NVS fails; Shell preset buttons use single-line dots instead of clipped wrapping (software/firmware build passed, hardware validation pending; see `docs/m4f-notes.md`).
 - M4e review fixes: the Shell status line now uses `COL_WARN` for non-zero exit
   codes and for the "exit status unknown" case instead of showing green;
   the pairing QR canvas targets 205 px again (Version 4 payload yields 5 px

@@ -14,6 +14,12 @@
 #include <cstring>
 #include <fcntl.h>
 static const char *TAG = "wifi";
+// Bound application-level validation against ESP-IDF 5.5 SoftAP field sizes
+// (esp_wifi_types_generic.h: uint8_t ssid[32], uint8_t password[64]).
+static_assert(adb::kApSsidMaxLen <= sizeof(wifi_ap_config_t::ssid),
+              "AP SSID limit exceeds wifi_ap_config_t::ssid");
+static_assert(adb::kApPasswordMaxLen < sizeof(wifi_ap_config_t::password),
+              "AP password limit leaves no NUL terminator space");
 static esp_netif_t *ap_netif = nullptr;
 static bool mdns_ready = false;
 static bool ap_running = false;
@@ -23,9 +29,12 @@ static std::string boot_password;
 static void fill_ap_config(wifi_config_t &ap, const std::string &ssid,
                            const std::string &password) {
   std::memset(&ap, 0, sizeof ap);
-  std::memcpy(ap.ap.ssid, ssid.data(), ssid.size());
-  ap.ap.ssid_len = static_cast<uint8_t>(ssid.size());
-  std::memcpy(ap.ap.password, password.data(), password.size());
+  const size_t ssid_len = std::min(ssid.size(), sizeof ap.ap.ssid);
+  std::memcpy(ap.ap.ssid, ssid.data(), ssid_len);
+  ap.ap.ssid_len = static_cast<uint8_t>(ssid_len);
+  const size_t pass_len =
+      std::min(password.size(), sizeof ap.ap.password - 1);
+  std::memcpy(ap.ap.password, password.data(), pass_len);
   ap.ap.channel = 6;
   ap.ap.max_connection = 4;
   ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
@@ -93,6 +102,11 @@ void wifi_start() {
   if (!adb::is_valid_ap_ssid(ssid)) {
     ESP_LOGW(TAG, "invalid AP SSID; using Kconfig default");
     ssid = CONFIG_ADB_AP_SSID;
+    if (!adb::is_valid_ap_ssid(ssid)) {
+      ESP_LOGE(TAG, "invalid Kconfig AP SSID (1-32 printable ASCII chars, "
+                    "no leading/trailing spaces)");
+      return;
+    }
   }
   if (!adb::is_valid_ap_password(password)) {
     ESP_LOGE(TAG, "invalid AP password (must be 8-63 printable ASCII chars)");
@@ -139,10 +153,13 @@ bool wifi_apply_ap_config(const std::string &ssid,
     cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
   }
   std::memset(cfg.ap.ssid, 0, sizeof cfg.ap.ssid);
-  std::memcpy(cfg.ap.ssid, ssid.data(), ssid.size());
-  cfg.ap.ssid_len = static_cast<uint8_t>(ssid.size());
+  const size_t ssid_len = std::min(ssid.size(), sizeof cfg.ap.ssid);
+  std::memcpy(cfg.ap.ssid, ssid.data(), ssid_len);
+  cfg.ap.ssid_len = static_cast<uint8_t>(ssid_len);
   std::memset(cfg.ap.password, 0, sizeof cfg.ap.password);
-  std::memcpy(cfg.ap.password, password.data(), password.size());
+  const size_t pass_len =
+      std::min(password.size(), sizeof cfg.ap.password - 1);
+  std::memcpy(cfg.ap.password, password.data(), pass_len);
   rc = esp_wifi_set_config(WIFI_IF_AP, &cfg);
   if (rc != ESP_OK) {
     ESP_LOGE(TAG, "apply AP config failed: %s; old AP unchanged",

@@ -38,12 +38,19 @@ bool is_valid_ap_ssid(const std::string &ssid);
 bool is_valid_ap_password(const std::string &password);
 bool is_valid_quick_command(const std::string &command);
 
-// Newline-separated encoding for NVS; skips invalid entries and caps at
-// kQuickCommandSlots. The encoded size stays well below the 4000-byte NVS limit.
+// Newline-separated canonical encoding for NVS: trims each entry, drops
+// empty/invalid/duplicate entries, then caps at kQuickCommandSlots. Output is
+// canonical so parse(format(v)) is consistent with format and
+// format(parse(s)) is idempotent; the encoded size stays well below the
+// 4000-byte NVS limit.
 std::string format_quick_commands(const std::vector<std::string> &commands);
 // Splits on newlines, trims, drops empty/invalid/duplicate lines and truncates
 // to max_count.
 std::vector<std::string> parse_quick_commands(
     const std::string &encoded, size_t max_count = kQuickCommandSlots);
+// Returns true when command (trimmed) equals any other slot's trimmed command,
+// ignoring the slot at `index` and empty/invalid entries.
+bool is_duplicate_quick_command(const std::vector<std::string> &commands,
+                                size_t index, const std::string &command);
 
 }  // namespace adb

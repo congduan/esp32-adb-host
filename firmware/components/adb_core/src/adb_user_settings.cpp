@@ -22,6 +22,10 @@ bool printable_ascii(const std::string &s) {
   }
   return true;
 }
+std::string canonical_quick_command(const std::string &command) {
+  std::string clean = trim(command);
+  return is_valid_quick_command(clean) ? clean : std::string();
+}
 }  // namespace
 
 bool is_valid_ap_ssid(const std::string &ssid) {
@@ -55,14 +59,15 @@ bool is_valid_quick_command(const std::string &command) {
 
 std::string format_quick_commands(const std::vector<std::string> &commands) {
   std::string out;
-  size_t count = 0;
+  std::unordered_set<std::string> seen;
   for (const auto &cmd : commands) {
-    if (!is_valid_quick_command(cmd))
+    std::string clean = canonical_quick_command(cmd);
+    if (clean.empty() || !seen.insert(clean).second)
       continue;
-    if (count++)
+    if (!out.empty())
       out.push_back('\n');
-    out += cmd;
-    if (count >= kQuickCommandSlots)
+    out += clean;
+    if (seen.size() >= kQuickCommandSlots)
       break;
   }
   return out;
@@ -85,6 +90,20 @@ std::vector<std::string> parse_quick_commands(const std::string &encoded,
     start = nl + 1;
   }
   return out;
+}
+
+bool is_duplicate_quick_command(const std::vector<std::string> &commands,
+                                size_t index, const std::string &command) {
+  std::string clean = canonical_quick_command(command);
+  if (clean.empty())
+    return false;
+  for (size_t i = 0; i < commands.size() && i < kQuickCommandSlots; ++i) {
+    if (i == index)
+      continue;
+    if (canonical_quick_command(commands[i]) == clean)
+      return true;
+  }
+  return false;
 }
 
 }  // namespace adb

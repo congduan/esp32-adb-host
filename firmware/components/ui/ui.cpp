@@ -953,20 +953,23 @@ static void confirm_yes_cb(lv_event_t *) {
       return;
     std::string old_ssid = app_settings.ap_ssid();
     std::string old_pass = app_settings.ap_password();
-    bool saved = (act == ConfirmAction::ApApplySsid)
-                     ? app_settings.set_ap_ssid(ap_ssid)
-                     : app_settings.set_ap_password(ap_pass);
-    if (!saved) {
-      set_app_settings_status("保存失败（NVS 写入错误）", COL_ERR);
+    std::string new_ssid =
+        (act == ConfirmAction::ApApplySsid) ? ap_ssid : old_ssid;
+    std::string new_pass =
+        (act == ConfirmAction::ApApplyPassword) ? ap_pass : old_pass;
+    // Apply to WiFi first so a failed reconfiguration never touches NVS.
+    if (!wifi_apply_ap_config(new_ssid, new_pass)) {
+      set_app_settings_status("热点应用失败，配置未变更", COL_ERR);
       return;
     }
-    if (!wifi_apply_ap_config(app_settings.ap_ssid(),
-                              app_settings.ap_password())) {
-      bool rolled_back = (act == ConfirmAction::ApApplySsid)
-                             ? app_settings.set_ap_ssid(old_ssid)
-                             : app_settings.set_ap_password(old_pass);
-      set_app_settings_status(rolled_back ? "热点应用失败，已保留原配置"
-                                          : "热点应用失败，回滚未成功",
+    bool saved = (act == ConfirmAction::ApApplySsid)
+                     ? app_settings.set_ap_ssid(new_ssid)
+                     : app_settings.set_ap_password(new_pass);
+    if (!saved) {
+      bool rolled_back = wifi_apply_ap_config(old_ssid, old_pass);
+      set_app_settings_status(rolled_back
+                                  ? "保存失败（NVS 写入错误），已回滚热点"
+                                  : "保存失败（NVS 写入错误），热点回滚失败",
                               COL_ERR);
       return;
     }
@@ -2182,7 +2185,13 @@ static void name_confirm() {
       if (name_pad_slot < 0 ||
           size_t(name_pad_slot) >= adb::kQuickCommandSlots)
         return;
-      if (!app_settings.set_quick_command(size_t(name_pad_slot), name_input)) {
+      std::string cmd = adb::trim(name_input);
+      if (adb::is_duplicate_quick_command(app_settings.quick_commands(),
+                                          size_t(name_pad_slot), cmd)) {
+        name_input_err("命令已存在");
+        return;
+      }
+      if (!app_settings.set_quick_command(size_t(name_pad_slot), cmd)) {
         name_input_err("保存失败（NVS 写入错误）");
         return;
       }
@@ -2329,6 +2338,7 @@ static lv_obj_t *make_settings_row(lv_obj_t *parent, lv_obj_t **value_out,
   auto *row = lv_obj_create(parent);
   lv_obj_set_size(row, kSettingsRowW, kBtnH);
   style_card_box(row, COL_CARD, kRadiusCard);
+  lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_pad_all(row, 0, 0);
   auto *l = lv_label_create(row);
   lv_label_set_text(l, "");
@@ -2342,6 +2352,7 @@ static lv_obj_t *make_settings_row(lv_obj_t *parent, lv_obj_t **value_out,
     *value_out = l;
   auto *btn = make_button(row, "修改", kSettingsEditW, kBtnH, cb, nullptr,
                           FONT_SMALL);
+  style_action_button(btn);
   lv_obj_align(btn, LV_ALIGN_RIGHT_MID, -kPadSm, 0);
   return row;
 }
@@ -2876,10 +2887,16 @@ static void show_shell(int id) {
   for (size_t i = 0; i < adb::kQuickCommandSlots; ++i) {
     const std::string &cmd = cmds[i];
     bool empty = cmd.empty();
+    lv_obj_t *lbl = nullptr;
     auto *b = make_button(row, empty ? "(未设置)" : cmd.c_str(), 190, kBtnH,
                           preset_clicked,
                           reinterpret_cast<void *>(intptr_t(i)), FONT_SMALL,
-                          nullptr, true);
+                          &lbl);
+    if (lbl) {
+      lv_obj_set_width(lbl, 190 - 2 * kPadSm);
+      lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
+      lv_obj_center(lbl);
+    }
     if (empty || manager->shell_status().busy)
       lv_obj_add_state(b, LV_STATE_DISABLED);
     preset_btns.push_back(b);
