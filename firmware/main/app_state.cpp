@@ -895,6 +895,7 @@ void DeviceManager::fail_device(int id, const std::string &reason) {
   auto it = find_locked(devices, id);
   if (it == devices.end())
     return;
+  ESP_LOGW(TAG, "device %d connect failed: %s", id, reason.c_str());
   if (it->lost) {
     it->state = DeviceState::disconnected;
     it->reason = reason;
@@ -1238,6 +1239,7 @@ void DeviceManager::do_shell(const std::string &cmd, uint32_t seq) {
         shell.error.clear();
       } else {
         shell.error = err;
+        ESP_LOGW(TAG, "shell failed (seq=%u): %s", seq, err.c_str());
       }
     }
   }
@@ -1455,6 +1457,8 @@ void DeviceManager::do_action(const ActionRequest &req, uint32_t seq) {
       action.truncated = result.truncated;
     }
   }
+  if (!ok)
+    ESP_LOGW(TAG, "action failed (seq=%u): %s", seq, err.c_str());
   if (!ok && !alive) {
     if (transport)
       transport->close();
@@ -1630,6 +1634,8 @@ void DeviceManager::do_file(const FileRequest &req, uint32_t seq) {
       file.message = msg;
     }
   }
+  if (!ok)
+    ESP_LOGW(TAG, "file transfer failed (seq=%u): %s", seq, err.c_str());
   if (!ok && !alive) {
     if (transport)
       transport->close();

@@ -1,0 +1,207 @@
+#include "app_log.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_log_level.h"
+#include "esp_log_timestamp.h"
+#include "esp_log_write.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include <algorithm>
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <new>
+#include <string>
+
+// Memory budget and lock policy: see app_log.h.
+namespace {
+constexpr size_t kScratchBytes = adb::kLogLineMax * 2;  // 256 B
+SemaphoreHandle_t g_mutex = nullptr;
+adb::LogBuffer *g_buffer = nullptr;
+vprintf_like_t g_origin = nullptr;
+char g_partial[kScratchBytes] = {};
+size_t g_partial_len = 0;
+std::atomic<uint64_t> g_generation{0};
+std::atomic<size_t> g_count{0};
+std::atomic<bool> g_started{false};
+
+uint8_t level_from_char(char c) {
+  switch (c) {
+  case 'E':
+    return ESP_LOG_ERROR;
+  case 'W':
+    return ESP_LOG_WARN;
+  case 'I':
+    return ESP_LOG_INFO;
+  case 'D':
+    return ESP_LOG_DEBUG;
+  case 'V':
+    return ESP_LOG_VERBOSE;
+  default:
+    return ESP_LOG_INFO;
+  }
+}
+
+// Strip ANSI SGR/CSI sequences (CONFIG_LOG_COLORS may be enabled downstream).
+std::string strip_ansi(const char *s) {
+  std::string out;
+  out.reserve(std::strlen(s));
+  for (const char *p = s; *p;) {
+    if (*p == '\x1b' && p[1] == '[') {
+      p += 2;
+      while (*p && !(*p >= '@' && *p <= '~'))
+        ++p;
+      if (*p)
+        ++p;
+      continue;
+    }
+    out.push_back(*p++);
+  }
+  return out;
+}
+
+// Must be called with g_mutex held. Never calls ESP_LOG*, never allocates.
+void push_line(const char *raw) {
+  std::string s = strip_ansi(raw);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\r'))
+    s.pop_back();
+  while (!s.empty() && s.front() == '\r')
+    s.erase(s.begin(), s.begin() + 1);
+
+  uint8_t level = ESP_LOG_INFO;
+  uint32_t timestamp_ms = esp_log_timestamp();
+  // ESP_LOG_VERSION 1 formats as "E (1234) tag: message".
+  if (s.size() >= 2 && std::strchr("EWI DV", s[0]) && s[1] == ' ') {
+    level = level_from_char(s[0]);
+    size_t pos = 2;
+    if (pos < s.size() && s[pos] == '(') {
+      size_t close = s.find(')', pos + 1);
+      if (close != std::string::npos) {
+        std::string digits = s.substr(pos + 1, close - pos - 1);
+        if (!digits.empty() &&
+            std::all_of(digits.begin(), digits.end(),
+                        [](char c) { return c >= '0' && c <= '9'; })) {
+          unsigned long v = std::strtoul(digits.c_str(), nullptr, 10);
+          timestamp_ms = static_cast<uint32_t>(v);
+        }
+        pos = close + 1;
+        if (pos < s.size() && s[pos] == ' ')
+          ++pos;
+      }
+    }
+    s = s.substr(pos);
+  }
+  if (s.empty())
+    return;  // skip blank lines and bare newline fragments
+  g_buffer->push(level, timestamp_ms, s);
+  g_count.store(g_buffer->count(), std::memory_order_relaxed);
+  g_generation.store(g_buffer->generation(), std::memory_order_release);
+}
+
+// Re-entrant vprintf hook installed via esp_log_set_vprintf(). The original
+// vprintf (normally &vprintf -> UART0) is called first, outside our mutex.
+int log_vprintf_hook(const char *fmt, va_list args) {
+  if (!g_origin)
+    return 0;
+  va_list copy;
+  va_copy(copy, args);
+  int written = g_origin(fmt, copy);
+  va_end(copy);
+  if (!g_buffer || !g_mutex)
+    return written;
+
+  char buf[kScratchBytes];
+  int n = vsnprintf(buf, sizeof(buf), fmt, args);
+  if (n < 0)
+    return written;
+  size_t len = std::min<size_t>(static_cast<size_t>(n), sizeof(buf) - 1);
+  if (xSemaphoreTake(g_mutex, 0) != pdTRUE)
+    return written;  // contended: preserve UART output, drop capture
+
+  for (size_t i = 0; i < len; ++i) {
+    char c = buf[i];
+    if (c == '\n') {
+      g_partial[g_partial_len] = '\0';
+      push_line(g_partial);
+      g_partial_len = 0;
+    } else if (g_partial_len + 1 < sizeof(g_partial)) {
+      g_partial[g_partial_len++] = c;
+    } else {
+      // Overlong fragment: flush a truncated line and restart with this byte.
+      g_partial[g_partial_len] = '\0';
+      push_line(g_partial);
+      g_partial_len = 0;
+      if (c != '\r')
+        g_partial[g_partial_len++] = c;
+    }
+  }
+  xSemaphoreGive(g_mutex);
+  return written;
+}
+
+}  // namespace
+
+void app_log_start() {
+  if (g_started.exchange(true))
+    return;
+  void *mem = heap_caps_malloc(sizeof(adb::LogBuffer), MALLOC_CAP_SPIRAM);
+  if (!mem) {
+    esp_log_write(ESP_LOG_WARN, "applog",
+                  "PSRAM allocation failed (%u B); in-app log capture disabled\n",
+                  static_cast<unsigned>(sizeof(adb::LogBuffer)));
+    return;
+  }
+  g_buffer = new (mem) adb::LogBuffer();
+  g_mutex = xSemaphoreCreateMutex();
+  if (!g_mutex) {
+    g_buffer->~LogBuffer();
+    heap_caps_free(mem);
+    g_buffer = nullptr;
+    esp_log_write(ESP_LOG_WARN, "applog",
+                  "log mutex creation failed; in-app log capture disabled\n");
+    return;
+  }
+  g_origin = esp_log_set_vprintf(log_vprintf_hook);
+  if (g_origin == log_vprintf_hook) {
+    esp_log_set_vprintf(g_origin ? g_origin : &vprintf);
+    g_origin = nullptr;
+    esp_log_write(ESP_LOG_WARN, "applog",
+                  "vprintf hook already installed; capture not changed\n");
+    return;
+  }
+  esp_log_write(ESP_LOG_INFO, "applog",
+                "log capture active: %u lines x %u B in PSRAM\n",
+                static_cast<unsigned>(adb::kLogCapacity),
+                static_cast<unsigned>(adb::kLogLineMax));
+}
+
+uint64_t app_log_generation() {
+  return g_generation.load(std::memory_order_acquire);
+}
+
+size_t app_log_count() {
+  return g_count.load(std::memory_order_relaxed);
+}
+
+bool app_log_get(size_t index_from_oldest, adb::LogLine &out) {
+  if (!g_buffer || !g_mutex ||
+      xSemaphoreTake(g_mutex, pdMS_TO_TICKS(10)) != pdTRUE)
+    return false;
+  size_t count = g_buffer->count();
+  bool ok = index_from_oldest < count &&
+            g_buffer->at(count - 1 - index_from_oldest, out);
+  xSemaphoreGive(g_mutex);
+  return ok;
+}
+
+void app_log_clear() {
+  if (!g_buffer || !g_mutex ||
+      xSemaphoreTake(g_mutex, pdMS_TO_TICKS(10)) != pdTRUE)
+    return;
+  g_buffer->clear();
+  g_partial_len = 0;
+  g_count.store(0, std::memory_order_relaxed);
+  g_generation.store(g_buffer->generation(), std::memory_order_release);
+  xSemaphoreGive(g_mutex);
+}

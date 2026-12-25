@@ -1,5 +1,6 @@
 #include "adb_usb.h"
 #include "adb_wifi.h"
+#include "app_log.h"
 #include "app_settings.h"
 #include "app_state.h"
 #include "board.h"
@@ -18,6 +19,8 @@ static void usb_changed(void *ctx, bool attached) {
     m->usb_detached();
 }
 extern "C" void app_main() {
+  // Install the vprintf hook early so startup logs are visible in the UI.
+  app_log_start();
   esp_err_t rc = nvs_flash_init();
   if (rc == ESP_ERR_NVS_NO_FREE_PAGES || rc == ESP_ERR_NVS_NEW_VERSION_FOUND) {
     nvs_flash_erase();
