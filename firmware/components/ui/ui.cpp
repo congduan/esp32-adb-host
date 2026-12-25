@@ -1,6 +1,8 @@
 #include "ui.h"
 #include "adb_actions.h"
+#include "adb_wifi.h"
 #include "sync_protocol.h"
+#include "app_settings.h"
 #include "app_state.h"
 #include "pairing_manager.h"
 #include "qrcodegen.h"
@@ -57,10 +59,31 @@ static constexpr int kLabelW = 290;
 static constexpr int kTextBoxW = 320;
 static constexpr int kActionBtnW = 286;
 static constexpr int kOverlayOpa = 235;
+// List top row (pair + settings) and AppSettings screen widths/heights.
+static constexpr int kListPairW = 200;
+static constexpr int kListSettingsW = 150;
+static constexpr int kListTopRowW = kListPairW + kGapMd + kListSettingsW;
+static constexpr int kSettingsContW = kPanelW;
+static constexpr int kSettingsContY = 80;
+static constexpr int kSettingsContH = 308;  // y=80..388, 8px above back button
+static constexpr int kSettingsRowW = kSettingsContW - 2 * kPadMd;
+static constexpr int kSettingsEditW = 72;
+static constexpr int kSettingsValueW = kSettingsRowW - kSettingsEditW -
+                                       2 * kPadSm - kPadMd - kGapSm;
+static constexpr int kSettingsLineH = 20;
+static constexpr int kNameKeyW = 50;
+static constexpr int kNameCols = 7;
 static_assert(kScreenRadius * 2 == kScreenSize, "round screen geometry");
 static_assert(kScreenCenter == kScreenRadius, "round screen center");
 static_assert(kSafeSquare <= kScreenSize && kEdgeMargin > 0, "safe square");
 static_assert(kBackH >= kTouchMin && kBtnH >= kTouchMin, "touch target");
+static_assert(kListPairW >= kTouchMin && kListSettingsW >= kTouchMin,
+              "list top row touch target");
+static_assert(kSettingsEditW >= kTouchMin, "settings edit touch target");
+static_assert(kSettingsContY + kSettingsContH <= kBackY - kGapMd,
+              "settings container clears back button");
+static_assert(kNameCols * kNameKeyW + (kNameCols - 1) * kGapXs == 374,
+              "name pad grid width");
 
 static constexpr uint32_t COL_PRIMARY = 0x4c8dff;
 static constexpr uint32_t COL_SUCCESS = 0x34c759;
@@ -94,6 +117,7 @@ enum class Screen {
   Packages,
   Package,
   Setting,
+  AppSettings,
   Files,
   PushList,
   AuthPrompt,
@@ -125,12 +149,28 @@ static std::string keypad_setting_ns;
 static std::string keypad_setting_key;
 static bool keypad_decimal = false;
 
-enum class ConfirmAction { None, ForceStop, SettingDelete };
+enum class ConfirmAction {
+  None,
+  ForceStop,
+  SettingDelete,
+  ApApplySsid,
+  ApApplyPassword
+};
 static lv_obj_t *confirm_overlay = nullptr;
 static ConfirmAction confirm_action = ConfirmAction::None;
 static std::string confirm_pkg;
 static std::string confirm_ns;
 static std::string confirm_key;
+static std::string confirm_ap_ssid;
+static std::string confirm_ap_pass;
+
+// Application settings screen (fixed node count: 5 command rows).
+static lv_obj_t *app_set_status = nullptr;
+static lv_obj_t *app_set_ssid_lbl = nullptr;
+static lv_obj_t *app_set_pass_lbl = nullptr;
+static lv_obj_t *app_set_row_lbls[adb::kQuickCommandSlots] = {};
+static std::string app_set_status_text;
+static uint32_t app_set_status_color = COL_MUTED;
 
 struct SettingPreset {
   const char *key;
@@ -222,7 +262,8 @@ static std::string shell_log;
 static uint32_t shell_last_seq = 0;
 static bool shell_was_busy = false;
 
-// Character keypad overlay for remote filenames.
+// Shared character keypad overlay for filenames, AP credentials and commands.
+enum class NamePadMode { RemoteFile, ApSsid, ApPassword, QuickCommand };
 static lv_obj_t *name_pad = nullptr;
 static lv_obj_t *name_input_lbl = nullptr;
 static lv_obj_t *name_grid = nullptr;
@@ -230,6 +271,9 @@ static lv_obj_t *name_mode_lbl = nullptr;
 static std::string name_input;
 static bool name_shift = false;
 static bool name_symbols = false;
+static NamePadMode name_pad_mode = NamePadMode::RemoteFile;
+static size_t name_pad_max_len = 64;
+static int name_pad_slot = -1;
 
 // First-time authorization prompt screen.
 static lv_obj_t *auth_name = nullptr;
@@ -278,14 +322,6 @@ static lv_obj_t *push_rows[kPushRowSlots] = {};
 static lv_obj_t *push_row_lbls[kPushRowSlots] = {};
 static int push_row_idx[kPushRowSlots] = {};
 static std::vector<StorageFile> push_items;
-
-static const char *kPresets[] = {
-    "getprop ro.product.model",
-    "getprop ro.build.version.release",
-    "pm list packages",
-    "settings get secure authentication_state",
-    "id",
-};
 
 static bool color_done(esp_lcd_panel_io_handle_t,
                        esp_lcd_panel_io_event_data_t *, void *) {
@@ -496,6 +532,9 @@ static void close_name_pad() {
   name_input.clear();
   name_shift = false;
   name_symbols = false;
+  name_pad_mode = NamePadMode::RemoteFile;
+  name_pad_max_len = 64;
+  name_pad_slot = -1;
 }
 static void close_confirm() {
   if (confirm_overlay) {
@@ -506,6 +545,8 @@ static void close_confirm() {
   confirm_pkg.clear();
   confirm_ns.clear();
   confirm_key.clear();
+  confirm_ap_ssid.clear();
+  confirm_ap_pass.clear();
 }
 static void close_overlays() {
   close_keypad();
@@ -555,6 +596,11 @@ static void reset_screen_refs() {
     push_row_lbls[i] = nullptr;
     push_row_idx[i] = -1;
   }
+  app_set_status = app_set_ssid_lbl = app_set_pass_lbl = nullptr;
+  for (size_t i = 0; i < adb::kQuickCommandSlots; ++i)
+    app_set_row_lbls[i] = nullptr;
+  app_set_status_text.clear();
+  app_set_status_color = COL_MUTED;
 }
 
 // ---------- List screen ----------
@@ -568,6 +614,9 @@ static void show_device_info(int id);
 static void show_packages(int id, bool reuse = false);
 static void show_package(int id, const std::string &pkg);
 static void show_setting(int id, int index);
+static void show_app_settings();
+static void set_app_settings_status(const std::string &text, uint32_t color);
+static void update_app_settings_ui();
 static void show_files(int id, bool show_latest = false);
 static void show_push_list(int id);
 static void show_auth_prompt(int id);
@@ -588,6 +637,7 @@ static void refresh_clicked(lv_event_t *) {
   show_list();
 }
 static void pair_clicked(lv_event_t *) { show_pair(); }
+static void app_settings_clicked(lv_event_t *) { show_app_settings(); }
 static void show_list() {
   close_overlays();
   current_screen = Screen::List;
@@ -595,8 +645,15 @@ static void show_list() {
   reset_screen_refs();
   auto *s = make_screen();
   make_header(s, "ADB 设备");
-  auto *pair_btn = make_button(s, "配对新设备", 210, kBtnH, pair_clicked);
-  lv_obj_align(pair_btn, LV_ALIGN_TOP_MID, 0, 96);
+  auto *top_row = lv_obj_create(s);
+  lv_obj_set_size(top_row, kListTopRowW, kBtnH);
+  lv_obj_align(top_row, LV_ALIGN_TOP_MID, 0, 96);
+  style_plain_box(top_row);
+  lv_obj_set_style_pad_column(top_row, kGapMd, 0);
+  lv_obj_set_flex_flow(top_row, LV_FLEX_FLOW_ROW);
+  lv_obj_remove_flag(top_row, LV_OBJ_FLAG_SCROLLABLE);
+  make_button(top_row, "配对新设备", kListPairW, kBtnH, pair_clicked);
+  make_button(top_row, "设置", kListSettingsW, kBtnH, app_settings_clicked);
   auto *list = lv_obj_create(s);
   lv_obj_set_size(list, 280, 164);
   lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 152);
@@ -607,7 +664,8 @@ static void show_list() {
   auto devices = manager->snapshot();
   if (devices.empty()) {
     auto *l = lv_label_create(list);
-    lv_label_set_text(l, "手机连接热点 esp32-adb\n后在这里出现");
+    std::string hint = "手机连接热点 " + app_settings.ap_ssid() + "\n后在这里出现";
+    lv_label_set_text(l, hint.c_str());
     lv_obj_set_style_text_font(l, FONT_BODY, 0);
     lv_obj_set_style_text_color(l, lv_color_hex(COL_MUTED), 0);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
@@ -846,6 +904,8 @@ static void confirm_yes_cb(lv_event_t *) {
   std::string pkg = confirm_pkg;
   std::string ns = confirm_ns;
   std::string key = confirm_key;
+  std::string ap_ssid = confirm_ap_ssid;
+  std::string ap_pass = confirm_ap_pass;
   close_confirm();
   if (act == ConfirmAction::ForceStop) {
     if (current_screen != Screen::Package)
@@ -887,6 +947,31 @@ static void confirm_yes_cb(lv_event_t *) {
       lv_label_set_text(set_status, "操作被拒绝（忙碌或未连接）");
     }
     update_setting_screen();
+  } else if (act == ConfirmAction::ApApplySsid ||
+             act == ConfirmAction::ApApplyPassword) {
+    if (current_screen != Screen::AppSettings)
+      return;
+    std::string old_ssid = app_settings.ap_ssid();
+    std::string old_pass = app_settings.ap_password();
+    bool saved = (act == ConfirmAction::ApApplySsid)
+                     ? app_settings.set_ap_ssid(ap_ssid)
+                     : app_settings.set_ap_password(ap_pass);
+    if (!saved) {
+      set_app_settings_status("保存失败（NVS 写入错误）", COL_ERR);
+      return;
+    }
+    if (!wifi_apply_ap_config(app_settings.ap_ssid(),
+                              app_settings.ap_password())) {
+      bool rolled_back = (act == ConfirmAction::ApApplySsid)
+                             ? app_settings.set_ap_ssid(old_ssid)
+                             : app_settings.set_ap_password(old_pass);
+      set_app_settings_status(rolled_back ? "热点应用失败，已保留原配置"
+                                          : "热点应用失败，回滚未成功",
+                              COL_ERR);
+      return;
+    }
+    set_app_settings_status("热点配置已保存并生效", COL_SUCCESS);
+    update_app_settings_ui();
   }
 }
 static void open_confirm(ConfirmAction act, const std::string &msg) {
@@ -2030,10 +2115,11 @@ static void name_build_keys() {
   if (!name_grid)
     return;
   lv_obj_clean(name_grid);
-  lv_obj_set_height(name_grid, name_symbols ? 100 : 204);
+  int key_count = 0;
   auto add_key = [&](const char *label, intptr_t val, const lv_font_t *font) {
-    make_button(name_grid, label, 50, kBtnH, name_key_cb,
+    make_button(name_grid, label, kNameKeyW, kBtnH, name_key_cb,
                 reinterpret_cast<void *>(val), font);
+    ++key_count;
   };
   if (!name_symbols) {
     const char *rows[4] = {"abcdefg", "hijklmn", "opqrstu", "vwxyz"};
@@ -2047,23 +2133,68 @@ static void name_build_keys() {
     add_key(name_shift ? "小写" : "大写", -4, FONT_SMALL);
     add_key("删除", -1, FONT_SMALL);
   } else {
-    const char *rows[2] = {"1234567", "890._-"};
-    for (int r = 0; r < 2; ++r) {
+    const char *rows[3] = {"1234567", "890._-", "=/:@#"};
+    int row_count = name_pad_mode == NamePadMode::RemoteFile ? 2 : 3;
+    for (int r = 0; r < row_count; ++r) {
       for (const char *p = rows[r]; *p; ++p) {
         char label[2] = {*p, 0};
         add_key(label, intptr_t((unsigned char)*p), FONT_TITLE);
       }
     }
+    if (name_pad_mode != NamePadMode::RemoteFile)
+      add_key("空格", intptr_t(' '), FONT_SMALL);
     add_key("删除", -1, FONT_SMALL);
   }
+  int grid_rows = (key_count + kNameCols - 1) / kNameCols;
+  lv_obj_set_height(name_grid, grid_rows * (kBtnH + kGapXs) - kGapXs);
+}
+static void name_input_err(const char *msg) {
+  if (!name_input_lbl)
+    return;
+  lv_obj_set_style_text_color(name_input_lbl, lv_color_hex(COL_ERR), 0);
+  lv_label_set_text(name_input_lbl, msg);
 }
 static void name_confirm() {
+  if (name_pad_mode != NamePadMode::RemoteFile) {
+    if (name_pad_mode == NamePadMode::ApSsid) {
+      if (!adb::is_valid_ap_ssid(name_input)) {
+        name_input_err("SSID 需 1-32 位可打印字符，无首尾空格");
+        return;
+      }
+      open_confirm(ConfirmAction::ApApplySsid, "修改热点将断开已连接设备");
+      confirm_ap_ssid = name_input;
+      confirm_ap_pass = app_settings.ap_password();
+      close_name_pad();
+    } else if (name_pad_mode == NamePadMode::ApPassword) {
+      if (!adb::is_valid_ap_password(name_input)) {
+        name_input_err("密码需 8-63 位可打印字符");
+        return;
+      }
+      open_confirm(ConfirmAction::ApApplyPassword, "修改热点将断开已连接设备");
+      confirm_ap_ssid = app_settings.ap_ssid();
+      confirm_ap_pass = name_input;
+      close_name_pad();
+    } else if (name_pad_mode == NamePadMode::QuickCommand) {
+      if (!adb::is_valid_quick_command(name_input)) {
+        name_input_err("命令需 1-64 位可打印字符");
+        return;
+      }
+      if (name_pad_slot < 0 ||
+          size_t(name_pad_slot) >= adb::kQuickCommandSlots)
+        return;
+      if (!app_settings.set_quick_command(size_t(name_pad_slot), name_input)) {
+        name_input_err("保存失败（NVS 写入错误）");
+        return;
+      }
+      close_name_pad();
+      set_app_settings_status("快捷命令已保存", COL_SUCCESS);
+      update_app_settings_ui();
+    }
+    return;
+  }
   std::string clean;
   if (!adb::sanitize_sync_name(name_input, clean)) {
-    if (name_input_lbl) {
-      lv_obj_set_style_text_color(name_input_lbl, lv_color_hex(COL_ERR), 0);
-      lv_label_set_text(name_input_lbl, "文件名无效");
-    }
+    name_input_err("文件名无效");
     return;
   }
   FileRequest req;
@@ -2071,10 +2202,7 @@ static void name_confirm() {
   req.remote_name = clean;
   req.local_name = clean;
   if (!manager->submit_file(req)) {
-    if (name_input_lbl) {
-      lv_obj_set_style_text_color(name_input_lbl, lv_color_hex(COL_ERR), 0);
-      lv_label_set_text(name_input_lbl, "提交失败（未连接/忙碌/无卡）");
-    }
+    name_input_err("提交失败（未连接/忙碌/无卡）");
     return;
   }
   close_name_pad();
@@ -2085,8 +2213,9 @@ static void name_key_cb(lv_event_t *e) {
   if (!name_pad)
     return;
   if (v > 0 && v < 127) {
-    if (name_input.size() < 64)
-      name_input.push_back(char(v));
+    char c = char(v);
+    if (c >= 0x20 && c <= 0x7E && name_input.size() < name_pad_max_len)
+      name_input.push_back(c);
   } else if (v == -1) {
     if (!name_input.empty())
       name_input.pop_back();
@@ -2114,14 +2243,30 @@ static void name_mode_cb(lv_event_t *) {
   if (name_mode_lbl)
     lv_label_set_text(name_mode_lbl, name_symbols ? "abc" : "123");
 }
-static void open_name_pad() {
+static void open_name_pad(NamePadMode mode = NamePadMode::RemoteFile,
+                          const std::string &initial = "", int slot = -1) {
   close_overlays();
+  name_pad_mode = mode;
+  name_pad_slot = slot;
+  name_pad_max_len = 64;
+  const char *title = "输入远端文件名";
+  if (mode == NamePadMode::ApSsid) {
+    title = "输入热点名称";
+    name_pad_max_len = adb::kApSsidMaxLen;
+  } else if (mode == NamePadMode::ApPassword) {
+    title = "输入热点密码";
+    name_pad_max_len = adb::kApPasswordMaxLen;
+  } else if (mode == NamePadMode::QuickCommand) {
+    title = "输入快捷命令";
+    name_pad_max_len = adb::kQuickCommandMaxLen;
+  }
   name_pad = make_overlay(name_pad_bg_cb);
-  make_label(name_pad, "输入远端文件名", FONT_BODY, COL_TEXT, 240, 44);
+  make_label(name_pad, title, FONT_BODY, COL_TEXT, 240, 44);
   make_text_box(name_pad, 270, 44, 70, &name_input_lbl, FONT_TITLE, COL_TEXT,
                 258, "_");
   name_grid = lv_obj_create(name_pad);
-  lv_obj_set_size(name_grid, 374, 204);
+  lv_obj_set_size(name_grid,
+                  kNameCols * kNameKeyW + (kNameCols - 1) * kGapXs, 204);
   lv_obj_align(name_grid, LV_ALIGN_TOP_MID, 0, 118);
   style_plain_box(name_grid);
   lv_obj_set_style_pad_row(name_grid, kGapXs, 0);
@@ -2141,8 +2286,136 @@ static void open_name_pad() {
               reinterpret_cast<void *>(intptr_t(-2)));
   make_button(bottom, "取消", 100, kBtnH, name_key_cb,
               reinterpret_cast<void *>(intptr_t(-3)));
+  name_input = initial;
+  if (name_input.size() > name_pad_max_len)
+    name_input.resize(name_pad_max_len);
   name_build_keys();
   name_update_input();
+}
+
+// ---------- Application settings screen ----------
+static void set_app_settings_status(const std::string &text, uint32_t color) {
+  app_set_status_text = text;
+  app_set_status_color = color;
+  if (app_set_status) {
+    lv_label_set_text(app_set_status, text.c_str());
+    lv_obj_set_style_text_color(app_set_status, lv_color_hex(color), 0);
+  }
+}
+static void update_app_settings_ui() {
+  if (app_set_ssid_lbl) {
+    std::string text = "SSID: " + app_settings.ap_ssid();
+    lv_label_set_text(app_set_ssid_lbl, text.c_str());
+  }
+  if (app_set_pass_lbl)
+    lv_label_set_text(app_set_pass_lbl, "密码: ••••••••");
+  auto cmds = app_settings.quick_commands();
+  for (size_t i = 0; i < adb::kQuickCommandSlots; ++i) {
+    if (!app_set_row_lbls[i])
+      continue;
+    std::string text = std::to_string(i + 1) + ". " +
+                       ((i < cmds.size() && !cmds[i].empty()) ? cmds[i]
+                                                               : "(未设置)");
+    lv_label_set_text(app_set_row_lbls[i], text.c_str());
+  }
+  if (app_set_status) {
+    lv_label_set_text(app_set_status, app_set_status_text.c_str());
+    lv_obj_set_style_text_color(app_set_status,
+                                lv_color_hex(app_set_status_color), 0);
+  }
+}
+static lv_obj_t *make_settings_row(lv_obj_t *parent, lv_obj_t **value_out,
+                                   lv_event_cb_t cb) {
+  auto *row = lv_obj_create(parent);
+  lv_obj_set_size(row, kSettingsRowW, kBtnH);
+  style_card_box(row, COL_CARD, kRadiusCard);
+  lv_obj_set_style_pad_all(row, 0, 0);
+  auto *l = lv_label_create(row);
+  lv_label_set_text(l, "");
+  lv_obj_set_style_text_font(l, FONT_SMALL, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_width(l, kSettingsValueW);
+  lv_obj_set_height(l, kSettingsLineH);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_align(l, LV_ALIGN_LEFT_MID, kPadMd, 0);
+  if (value_out)
+    *value_out = l;
+  auto *btn = make_button(row, "修改", kSettingsEditW, kBtnH, cb, nullptr,
+                          FONT_SMALL);
+  lv_obj_align(btn, LV_ALIGN_RIGHT_MID, -kPadSm, 0);
+  return row;
+}
+static lv_obj_t *make_row_button(lv_obj_t *parent, const char *text,
+                                 lv_event_cb_t cb, void *data,
+                                 lv_obj_t **label_out) {
+  auto *b = make_button(parent, text, kSettingsRowW, kBtnH, cb, data,
+                        FONT_SMALL, label_out);
+  if (label_out && *label_out) {
+    lv_obj_set_width(*label_out, kSettingsRowW - 2 * kPadMd);
+    lv_obj_set_height(*label_out, kSettingsLineH);
+    lv_label_set_long_mode(*label_out, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align(*label_out, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_align(*label_out, LV_ALIGN_LEFT_MID, kPadMd, 0);
+  }
+  return b;
+}
+static void app_settings_back_clicked(lv_event_t *) { show_list(); }
+static void ap_ssid_edit_clicked(lv_event_t *) {
+  open_name_pad(NamePadMode::ApSsid, app_settings.ap_ssid());
+}
+static void ap_password_edit_clicked(lv_event_t *) {
+  open_name_pad(NamePadMode::ApPassword, "");
+}
+static void quick_cmd_edit_clicked(lv_event_t *e) {
+  int idx = int(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+  if (idx < 0 || size_t(idx) >= adb::kQuickCommandSlots)
+    return;
+  auto cmds = app_settings.quick_commands();
+  open_name_pad(NamePadMode::QuickCommand, cmds[size_t(idx)], idx);
+}
+static void quick_cmd_reset_clicked(lv_event_t *) {
+  if (!app_settings.reset_quick_commands()) {
+    set_app_settings_status("恢复默认失败（NVS 写入错误）", COL_ERR);
+    return;
+  }
+  set_app_settings_status("已恢复默认快捷命令", COL_SUCCESS);
+  update_app_settings_ui();
+}
+static void show_app_settings() {
+  close_overlays();
+  current_screen = Screen::AppSettings;
+  current_id = -1;
+  reset_screen_refs();
+  auto *s = make_screen();
+  make_header(s, "设置");
+  auto *cont = lv_obj_create(s);
+  lv_obj_set_size(cont, kSettingsContW, kSettingsContH);
+  lv_obj_align(cont, LV_ALIGN_TOP_MID, 0, kSettingsContY);
+  style_plain_box(cont);
+  lv_obj_set_style_pad_left(cont, kPadMd, 0);
+  lv_obj_set_style_pad_right(cont, kPadMd, 0);
+  lv_obj_set_style_pad_row(cont, kGapMd, 0);
+  lv_obj_set_flex_flow(cont, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scroll_dir(cont, LV_DIR_VER);
+  lv_obj_add_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
+  make_flex_label(cont, "热点", FONT_SMALL, COL_MUTED, kSettingsRowW);
+  make_settings_row(cont, &app_set_ssid_lbl, ap_ssid_edit_clicked);
+  make_settings_row(cont, &app_set_pass_lbl, ap_password_edit_clicked);
+  make_flex_label(cont, "修改后将重启热点，已连接的手机需要重新连接",
+                  FONT_SMALL, COL_MUTED, kSettingsRowW);
+  app_set_status =
+      make_flex_label(cont, "", FONT_SMALL, COL_MUTED, kSettingsRowW);
+  make_flex_label(cont, "Shell 快捷命令", FONT_SMALL, COL_MUTED,
+                  kSettingsRowW);
+  for (size_t i = 0; i < adb::kQuickCommandSlots; ++i) {
+    make_row_button(cont, "", quick_cmd_edit_clicked,
+                    reinterpret_cast<void *>(intptr_t(i)),
+                    &app_set_row_lbls[i]);
+  }
+  make_row_button(cont, "恢复默认", quick_cmd_reset_clicked, nullptr, nullptr);
+  make_back_button(s, app_settings_back_clicked);
+  update_app_settings_ui();
+  replace(s);
 }
 
 static void files_pull_clicked(lv_event_t *);
@@ -2471,11 +2744,15 @@ static void show_push_list(int id) {
 // ---------- Shell screen ----------
 static void update_shell_screen();
 static void preset_clicked(lv_event_t *e) {
-  const char *cmd = static_cast<const char *>(lv_event_get_user_data(e));
-  if (!cmd || manager->shell_status().busy)
+  int idx = int(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+  if (idx < 0 || size_t(idx) >= adb::kQuickCommandSlots ||
+      manager->shell_status().busy)
+    return;
+  auto cmds = app_settings.quick_commands();
+  if (size_t(idx) >= cmds.size() || cmds[size_t(idx)].empty())
     return;
   uint32_t seq = 0;
-  manager->submit_shell(cmd, &seq);
+  manager->submit_shell(cmds[size_t(idx)], &seq);
   update_shell_screen();
 }
 static void shell_back_clicked(lv_event_t *) { show_device(current_id); }
@@ -2549,11 +2826,12 @@ static void update_shell_screen() {
   }
   if (st.busy != shell_was_busy) {
     shell_was_busy = st.busy;
-    for (auto *b : preset_btns) {
-      if (st.busy)
-        lv_obj_add_state(b, LV_STATE_DISABLED);
+    auto cmds = app_settings.quick_commands();
+    for (size_t i = 0; i < preset_btns.size(); ++i) {
+      if (st.busy || (i < cmds.size() && cmds[i].empty()))
+        lv_obj_add_state(preset_btns[i], LV_STATE_DISABLED);
       else
-        lv_obj_remove_state(b, LV_STATE_DISABLED);
+        lv_obj_remove_state(preset_btns[i], LV_STATE_DISABLED);
     }
   }
 }
@@ -2594,10 +2872,15 @@ static void show_shell(int id) {
   lv_obj_set_style_pad_column(row, kGapSm, 0);
   lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
   lv_obj_set_scroll_dir(row, LV_DIR_HOR);
-  for (auto *cmd : kPresets) {
-    auto *b = make_button(row, cmd, 190, kBtnH, preset_clicked,
-                          const_cast<char *>(cmd), FONT_SMALL, nullptr, true);
-    if (manager->shell_status().busy)
+  auto cmds = app_settings.quick_commands();
+  for (size_t i = 0; i < adb::kQuickCommandSlots; ++i) {
+    const std::string &cmd = cmds[i];
+    bool empty = cmd.empty();
+    auto *b = make_button(row, empty ? "(未设置)" : cmd.c_str(), 190, kBtnH,
+                          preset_clicked,
+                          reinterpret_cast<void *>(intptr_t(i)), FONT_SMALL,
+                          nullptr, true);
+    if (empty || manager->shell_status().busy)
       lv_obj_add_state(b, LV_STATE_DISABLED);
     preset_btns.push_back(b);
   }
