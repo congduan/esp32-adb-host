@@ -9,7 +9,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ### Added
 
 - M5a in-app system logs page and error observability: a fixed 64-entry ring
-  buffer in `adb_core` (128 B/line, UTF-8-safe sanitization and truncation),
+  buffer in `adb_core` (136 B/line = 128 B text + 8 B header, UTF-8-safe
+  sanitization and truncation),
   an early `esp_log_set_vprintf()` hook capturing ESP-IDF logs into PSRAM
   while forwarding to UART first under a non-blocking mutex, and a
   virtualized 8-row Logs screen reachable from Settings with level coloring
@@ -29,6 +30,16 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- M5a review fixes: atomic publication of the global `vprintf` hook with safe
+  rollback and ISR/scheduler guard; zero heap allocation and strict RFC 3629
+  UTF-8 validation on the log path, with pure ANSI/header parsers covered by
+  host tests; exact ESP_LOG_VERSION=1 header parsing and immediate flush of
+  truncated/unterminated lines; standard `ESP_LOGW`/`ESP_LOGI` startup messages;
+  a 9th recycled label row to close the non-aligned scroll gap plus scroll
+  rebind throttling; removal of the plaintext QR pairing password from logs,
+  lock-outside shell failure logging, and file-transfer failure log deduplication
+  (software/firmware build passed, hardware validation pending; see
+  `docs/m5a-notes.md`).
 - M4f review fixes: `wifi_start()` revalidates the `CONFIG_ADB_AP_SSID` fallback and both `fill_ap_config()`/`wifi_apply_ap_config()` clamp copies against `wifi_ap_config_t` field sizes with compile-time `static_assert`s; quick-command formatting is canonical (trim, validate, deduplicate, then cap) and `set_quick_command()` rejects empty and cross-slot duplicate commands with distinct UI error messages, eliminating silent slot clearing; the settings row "修改" button now has an action-button outline and the row is non-scrollable; first-boot AP defaults honor valid `CONFIG_ADB_AP_*` before the built-in defaults; AP reconfiguration applies to WiFi before writing NVS and rolls back the running AP if NVS fails; Shell preset buttons use single-line dots instead of clipped wrapping (software/firmware build passed, hardware validation pending; see `docs/m4f-notes.md`).
 - M4e review fixes: the Shell status line now uses `COL_WARN` for non-zero exit
   codes and for the "exit status unknown" case instead of showing green;

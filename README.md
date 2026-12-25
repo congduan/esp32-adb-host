@@ -71,8 +71,8 @@ compiled & unit-tested on Linux without any hardware.
 | **M1** | ESP-IDF skeleton · `adb_core` protocol + RSA auth · board/UI · USB & Wi-Fi skeletons | ✅ |
 | **M2** | NVS key store · SoftAP discovery · real TCP → `CNXN`/`A_AUTH` → shell · real UI | ✅ |
 | **M3a** | SPAKE2 + pairing protocol (host-tested) · QR pairing screen · mDNS browse | ✅ |
-| **M3b** | TLS 1.3 transport, client certs, end-to-end wireless pairing + TLS connect | ✅ |
-| **M4** | Quick actions, sync file push/pull, visual polish, settings UI | ✅ |
+| **M3b** | TLS 1.3 transport, client certs, end-to-end wireless pairing + TLS connect | 🟡 software/build passed; hardware validation pending |
+| **M4** | Quick actions, sync file push/pull, visual polish, settings UI | 🟡 software/build passed; hardware validation pending |
 | **M5** | Stability, logs, CI/release hardening | 🟡 logs/CI/docs/Release done; long-run stability ⏳ hardware pending |
 
 See [ROADMAP.md](ROADMAP.md) for the full checklist. What is verified in
@@ -81,8 +81,9 @@ M5a adds an in-app system logs page and error-log capture (software/firmware
 build/CI passed, hardware validation pending; see `docs/m5a-notes.md`).
 
 > **Release `v0.1.0` is a developer preview.** Plaintext TCP ADB works for
-> devices with `adb tcpip 5555` enabled; Android 11+ wireless debugging needs
-> the M3b TLS integration. USB-OTG host needs external 5 V VBUS (see below).
+> devices with `adb tcpip 5555` enabled; Android 11+ wireless debugging uses the
+> TLS 1.3 + SPAKE2 pairing path implemented in M3b (software/build passed,
+> hardware validation pending). USB-OTG host needs external 5 V VBUS (see below).
 
 ## Hardware
 
@@ -161,8 +162,9 @@ pairing manager) and `firmware/components/` (`adb_core`, `adb_usb`, `adb_wifi`,
    `settings get secure authentication_state`, …) and read the output.
 5. **Pair a new phone (Android 11+)** — *Pair new device* → QR code is shown;
    on the phone: *Developer options → Wireless debugging → Pair device with QR
-   code*, scan the screen. mDNS discovery for the pairing/connect services is
-   wired; the TLS handshake lands in M3b.
+   code*, scan the screen. mDNS discovery for the pairing/connect services and
+   the TLS 1.3 + SPAKE2 handshake are implemented (M3b: software/build passed,
+   hardware validation pending).
 
 Console commands mirror the UI on UART0 (`help` prints them all).
 
