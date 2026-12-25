@@ -71,12 +71,14 @@ compiled & unit-tested on Linux without any hardware.
 | **M1** | ESP-IDF skeleton · `adb_core` protocol + RSA auth · board/UI · USB & Wi-Fi skeletons | ✅ |
 | **M2** | NVS key store · SoftAP discovery · real TCP → `CNXN`/`A_AUTH` → shell · real UI | ✅ |
 | **M3a** | SPAKE2 + pairing protocol (host-tested) · QR pairing screen · mDNS browse | ✅ |
-| **M3b** | TLS 1.3 transport, client certs, end-to-end wireless pairing + TLS connect | 🟡 in progress |
-| **M4** | Quick actions, sync file push/pull, visual polish, settings UI | ⬜ |
-| **M5** | Stability, logs, CI/release hardening | ⬜ |
+| **M3b** | TLS 1.3 transport, client certs, end-to-end wireless pairing + TLS connect | ✅ |
+| **M4** | Quick actions, sync file push/pull, visual polish, settings UI | ✅ |
+| **M5** | Stability, logs, CI/release hardening | 🟡 logs/CI/docs/Release done; long-run stability ⏳ hardware pending |
 
 See [ROADMAP.md](ROADMAP.md) for the full checklist. What is verified in
-software vs. what needs real hardware is tracked honestly in `docs/m*-notes.md`.
+software vs. what needs real hardware is tracked honestly in `docs/m*-notes.md`;
+M5a adds an in-app system logs page and error-log capture (software/firmware
+build/CI passed, hardware validation pending; see `docs/m5a-notes.md`).
 
 > **Release `v0.1.0` is a developer preview.** Plaintext TCP ADB works for
 > devices with `adb tcpip 5555` enabled; Android 11+ wireless debugging needs

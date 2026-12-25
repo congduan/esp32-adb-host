@@ -8,6 +8,15 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- M5a in-app system logs page and error observability: a fixed 64-entry ring
+  buffer in `adb_core` (128 B/line, UTF-8-safe sanitization and truncation),
+  an early `esp_log_set_vprintf()` hook capturing ESP-IDF logs into PSRAM
+  while forwarding to UART first under a non-blocking mutex, and a
+  virtualized 8-row Logs screen reachable from Settings with level coloring
+  and confirmation-gated clear. Key connection, shell, action, file-transfer,
+  AP-apply and NVS failure paths now emit `ESP_LOGW`/`ESP_LOGE`. Adds an
+  eighth host test suite (`log_tests`); software/firmware build/CI passed,
+  hardware validation pending (see `docs/m5a-notes.md`).
 - M4f application settings page: runtime-editable SoftAP SSID/password and five
   Shell quick commands persisted in a dedicated `appcfg` NVS namespace with
   printable-ASCII validation in `adb_core` and a seventh host test suite. The
