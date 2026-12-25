@@ -71,6 +71,6 @@ M4a 实现范围、API 取舍与验证边界见 [M4a 实现说明](docs/m4a-note
 - ✅ 日志页 + 错误可观测性（M5a：`adb_core::LogBuffer` 环形缓冲、PSRAM vprintf hook 捕获、设置页入口与 8 行虚拟化日志页、关键错误路径补 `ESP_LOGW/E`；8/8 主机测试与固件构建通过，真机待验证）
 - ⏳ 长跑稳定性（纯真机项，待上板实测）
 - ✅ CI（GitHub Actions：`.github/workflows/ci.yml` 等，host_tests + `idf.py build` 全绿）
-- ✅ README 补硬件接法与刷机说明、Release 固件（`docs/hardware.md`、`docs/flashing.md`、README 刷机段与 `v0.1.0` Release 已发布）
+- ✅ README 补硬件接法与刷机说明、Release 固件（`docs/hardware.md`、`docs/flashing.md`、README 刷机段；`v0.1.0` 与 `v0.2.0` Release 均已发布，资产 `SHA256SUMS.txt` 校验通过；两者均为软件/构建/CI 通过、真机待验证）
 
 M5a 实现范围、内存预算/弦宽核算、错误路径清单与接板核对项见 [M5a 实现说明](docs/m5a-notes.md)；勾选仅表示主机测试与固件构建通过，未做真机验证。
