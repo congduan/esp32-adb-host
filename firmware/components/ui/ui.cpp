@@ -87,13 +87,15 @@ static_assert(kSettingsContY + kSettingsContH <= kBackY - kGapMd,
               "settings container clears back button");
 static_assert(kNameCols * kNameKeyW + (kNameCols - 1) * kGapXs == 374,
               "name pad grid width");
-// Logs screen: 8 fixed mono label rows (no per-line widgets), plus a fixed
-// bottom row of two buttons (106x52 each, total span 220 px inside the
+// Logs screen: 224 px viewport = 8 rows of 28 px, with 9 recycled mono label
+// rows so a non-row-aligned scroll (9 spans at once) leaves no bottom gap; plus
+// a fixed bottom row of two buttons (106x52 each, total span 220 px inside the
 // ~239.5 px chord at y=448; see docs/m5a-notes.md).
 static constexpr int kLogRowH = 28;
-static constexpr int kLogRowSlots = 8;
+static constexpr int kLogsListRows = 8;
+static constexpr int kLogRowSlots = kLogsListRows + 1;      // 9 rows for 8 visible
 static constexpr int kLogsListY = 100;
-static constexpr int kLogsListH = kLogRowSlots * kLogRowH;  // 224, y=100..324
+static constexpr int kLogsListH = kLogsListRows * kLogRowH;  // 224, y=100..324
 static constexpr int kLogsCountY = 336;
 static constexpr int kLogsBtnW = 106;
 static_assert(kLogsBtnW >= kTouchMin, "logs button touch target");
@@ -350,6 +352,8 @@ static lv_obj_t *logs_count = nullptr;
 static lv_obj_t *logs_row_lbls[kLogRowSlots] = {};
 static uint64_t logs_shown_gen = ~0ULL;
 static bool logs_scroll_pending = true;
+static int logs_bound_first = -1;
+static uint64_t logs_bound_gen = ~0ULL;
 
 static bool color_done(esp_lcd_panel_io_handle_t,
                        esp_lcd_panel_io_event_data_t *, void *) {
@@ -634,6 +638,8 @@ static void reset_screen_refs() {
     logs_row_lbls[i] = nullptr;
   logs_shown_gen = ~0ULL;
   logs_scroll_pending = true;
+  logs_bound_first = -1;
+  logs_bound_gen = ~0ULL;
 }
 
 // ---------- List screen ----------
@@ -1019,6 +1025,8 @@ static void confirm_yes_cb(lv_event_t *) {
     app_log_clear();
     logs_shown_gen = ~0ULL;
     logs_scroll_pending = true;
+    logs_bound_first = -1;
+    logs_bound_gen = ~0ULL;
     update_logs_screen();
   }
 }
@@ -2515,7 +2523,7 @@ static void update_files_screen() {
       files_cancelling = false;
       if (fv.failed) {
         std::string e = fv.error.empty() ? "传输失败" : fv.error;
-        ESP_LOGW("ui", "file transfer failed: %s", e.c_str());
+        // File-transfer failures are logged once in app_state.cpp.
         if (fv.cancelled)
           set_files_status(e == "已取消" ? e : ("已取消: " + e), COL_WARN);
         else
@@ -3112,13 +3120,16 @@ static void show_pair() {
   update_pair_screen();
 }
 
-// ---------- Logs screen (virtualized, 8 recycled label rows) ----------
+// ---------- Logs screen (virtualized, 9 recycled label rows) ----------
 static void logs_recycle_rows();
 static void logs_clear_clicked(lv_event_t *) {
   open_confirm(ConfirmAction::LogsClear, "清空全部设备日志？");
 }
 static void logs_back_clicked(lv_event_t *) { show_app_settings(); }
-static void logs_scroll_cb(lv_event_t *) { logs_recycle_rows(); }
+static void logs_scroll_cb(lv_event_t *e) {
+  if (lv_event_get_target(e) == logs_list)
+    logs_recycle_rows();
+}
 static void show_logs() {
   close_overlays();
   current_screen = Screen::Logs;
@@ -3126,6 +3137,8 @@ static void show_logs() {
   reset_screen_refs();
   logs_shown_gen = ~0ULL;
   logs_scroll_pending = true;
+  logs_bound_first = -1;
+  logs_bound_gen = ~0ULL;
   auto *s = make_screen();
   make_header(s, "日志");
   logs_count = make_label(s, "缓冲 0/64 条", FONT_SMALL, COL_MUTED, kPanelW,
@@ -3181,6 +3194,11 @@ static void logs_recycle_rows() {
     first = total - 1;
   if (first < 0)
     first = 0;
+  uint64_t gen = app_log_generation();
+  if (first == logs_bound_first && gen == logs_bound_gen)
+    return;  // throttle: same rows and same buffer generation, nothing to rebind
+  logs_bound_first = first;
+  logs_bound_gen = gen;
   for (int slot = 0; slot < kLogRowSlots; ++slot) {
     auto *l = logs_row_lbls[slot];
     if (!l)
