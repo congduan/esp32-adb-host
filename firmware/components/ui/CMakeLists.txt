@@ -1,1 +1,1 @@
-idf_component_register(SRCS ui.cpp INCLUDE_DIRS include PRIV_INCLUDE_DIRS "../../main" REQUIRES board lvgl esp_timer adb_core adb_wifi qr storage)
+idf_component_register(SRCS ui.cpp fonts/lv_font_cjk_14.c fonts/lv_font_cjk_16.c fonts/lv_font_cjk_20.c INCLUDE_DIRS include PRIV_INCLUDE_DIRS "../../main" REQUIRES board lvgl esp_timer adb_core adb_wifi qr storage)

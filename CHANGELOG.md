@@ -8,6 +8,17 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 _No unreleased changes._
 
+## [0.2.1] - 2026-12-26
+
+### Fixed
+
+- CJK UI text no longer renders as missing-glyph boxes. The built-in LVGL
+  SimSun fallback only covers ~250 characters, so labels such as 设备 / 设置 /
+  重新扫描 / 手机连接热点 / 刷新 fell through to tofu. The UI now falls back to
+  generated per-size CJK fonts (3783 glyphs: all UI-source characters, GB2312
+  level-1 Hanzi and punctuation) built by `tools/gen-cjk-fonts.py`; the
+  deprecated built-in SimSun font is disabled. See `docs/ui-cjk-font-notes.md`.
+
 ## [0.2.0] - 2026-12-25
 
 Second tagged build. Adds sync file transfer with TF-card storage, device

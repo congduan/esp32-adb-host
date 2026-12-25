@@ -26,6 +26,9 @@ static PairingManager *pairing = nullptr;
 static board_display_t *panel = nullptr;
 static SemaphoreHandle_t done = nullptr;
 static lv_font_t body_font, small_font, subtitle_font, shell_font;
+LV_FONT_DECLARE(lv_font_cjk_14);
+LV_FONT_DECLARE(lv_font_cjk_16);
+LV_FONT_DECLARE(lv_font_cjk_20);
 
 // ---------- M4e design tokens (480x480 circular AMOLED) ----------
 // The panel is a circle of radius 240 centered at (240, 240): the usable
@@ -3281,13 +3284,13 @@ static void update_logs_screen() {
 static void task(void *) {
   lv_init();
   body_font = lv_font_montserrat_16;
-  body_font.fallback = &lv_font_simsun_16_cjk;
+  body_font.fallback = &lv_font_cjk_16;
   small_font = lv_font_montserrat_14;
-  small_font.fallback = &lv_font_simsun_16_cjk;
+  small_font.fallback = &lv_font_cjk_14;
   subtitle_font = lv_font_montserrat_20;
-  subtitle_font.fallback = &lv_font_simsun_16_cjk;
+  subtitle_font.fallback = &lv_font_cjk_20;
   shell_font = lv_font_unscii_16;
-  shell_font.fallback = &lv_font_simsun_16_cjk;
+  shell_font.fallback = &lv_font_cjk_16;
   lv_tick_set_cb([]() -> uint32_t { return esp_timer_get_time() / 1000; });
   auto *d = lv_display_create(480, 480);
   lv_display_set_color_format(d, LV_COLOR_FORMAT_RGB565);
